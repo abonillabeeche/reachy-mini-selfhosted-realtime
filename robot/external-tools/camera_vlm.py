@@ -84,18 +84,18 @@ class CameraVLM(Tool):
             tracking_was_active = False
 
         try:
-            current_head_pose = deps.reachy_mini.get_current_head_pose()
-            head_joints, current_antennas = deps.reachy_mini.get_current_joint_positions()
-            current_body_yaw = float(head_joints[0])
+            pre_aim_head_pose = deps.reachy_mini.get_current_head_pose()
+            head_joints, pre_aim_antennas = deps.reachy_mini.get_current_joint_positions()
+            pre_aim_body_yaw = float(head_joints[0])
             aim_pose = create_head_pose(0, 0, 0, 0, AIM_PITCH_DEG, 0, degrees=True)
             deps.movement_manager.queue_move(
                 GotoQueueMove(
                     target_head_pose=aim_pose,
-                    start_head_pose=current_head_pose,
+                    start_head_pose=pre_aim_head_pose,
                     target_antennas=(0.0, 0.0),
-                    start_antennas=(current_antennas[0], current_antennas[1]),
+                    start_antennas=(pre_aim_antennas[0], pre_aim_antennas[1]),
                     target_body_yaw=0.0,
-                    start_body_yaw=current_body_yaw,
+                    start_body_yaw=pre_aim_body_yaw,
                     duration=AIM_SETTLE_S,
                 )
             )
@@ -103,6 +103,27 @@ class CameraVLM(Tool):
 
             jpeg_bytes = deps.reachy_mini.media.get_frame_jpeg()
         finally:
+            # Ease back to wherever tracking had her before we took over, instead
+            # of re-enabling tracking straight from the tilted-down aim pose --
+            # otherwise tracking has to snap back to the face in one big jump,
+            # which reads as an aggressive scan (reported directly: "after I ask
+            # about my clothes, it scans a little too aggressive").
+            try:
+                head_joints_now, antennas_now = deps.reachy_mini.get_current_joint_positions()
+                deps.movement_manager.queue_move(
+                    GotoQueueMove(
+                        target_head_pose=pre_aim_head_pose,
+                        start_head_pose=deps.reachy_mini.get_current_head_pose(),
+                        target_antennas=(pre_aim_antennas[0], pre_aim_antennas[1]),
+                        start_antennas=(antennas_now[0], antennas_now[1]),
+                        target_body_yaw=pre_aim_body_yaw,
+                        start_body_yaw=float(head_joints_now[0]),
+                        duration=AIM_SETTLE_S,
+                    )
+                )
+                await asyncio.sleep(AIM_SETTLE_S + 0.2)
+            except Exception:
+                logger.warning("Failed to ease back from camera_vlm aim pose", exc_info=True)
             if tracking_was_active:
                 try:
                     deps.reachy_mini.start_head_tracking()
