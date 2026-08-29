@@ -1,0 +1,23 @@
+apiVersion: v1
+kind: Service
+metadata:
+  labels:
+    app: reachy-s2s
+  name: reachy-s2s
+  namespace: reachy-s2s
+spec:
+  externalTrafficPolicy: Cluster
+  internalTrafficPolicy: Cluster
+  ipFamilies:
+  - IPv4
+  ipFamilyPolicy: SingleStack
+  ports:
+  - name: ws
+    nodePort: 31765
+    port: 8765
+    protocol: TCP
+    targetPort: 8765
+  selector:
+    app: reachy-s2s
+  sessionAffinity: None
+  type: NodePort
