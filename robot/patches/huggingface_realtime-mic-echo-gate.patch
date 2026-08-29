@@ -1,6 +1,6 @@
 --- huggingface_realtime.py.orig	2026-08-29 02:39:30.056453333 +0100
-+++ huggingface_realtime.py	2026-08-29 02:48:54.446324447 +0100
-@@ -164,6 +164,18 @@
++++ huggingface_realtime.py	2026-08-29 02:52:38.826296034 +0100
+@@ -164,6 +164,26 @@
          self._in_flight_tool_calls: set[str] = set()
          self._tool_batch_needs_response = False
  
@@ -9,43 +9,64 @@
 +        # daemon's built-in AEC only covers the internal speaker+mic pair).
 +        # Without this, her own voice bleeding into the mic gets read by the
 +        # server VAD as a user interruption and cuts her off mid-reply.
-+        # Suppress forwarding mic audio while she is speaking, plus a tail
-+        # buffer after response completion to cover the external speaker's
-+        # own output latency (~1.5s observed) before audio has fully played.
++        #
++        # A flat mute-tail after each response was not enough for long
++        # replies: audio is generated/transmitted much faster than it plays
++        # back in real time, so a long reply can still have most of its
++        # audio unplayed when response.done fires -- a fixed tail sized for
++        # short replies leaves long ones exposed. Instead, track the actual
++        # queued audio duration for the in-flight response (summed from
++        # each output_audio.delta's sample count) and size the post-done
++        # mute window to that duration plus a small fixed hardware-latency
++        # buffer, so it scales with how much is really left to play.
 +        self._assistant_audio_active: bool = False
 +        self._assistant_audio_mute_until: float = 0.0
-+        self._MIC_MUTE_TAIL_S: float = 6.0
++        self._assistant_audio_queued_s: float = 0.0
++        self._MIC_MUTE_HW_LATENCY_S: float = 2.0
 +
      @staticmethod
      def _sanitize_tool_result_for_model(tool_name: str, tool_result: dict[str, Any]) -> dict[str, Any]:
          """Remove bulky transport-only fields before echoing tool output back to the model."""
-@@ -757,6 +769,8 @@
+@@ -757,6 +777,10 @@
                          logger.debug("User speech stopped - server will auto-commit with VAD")
  
                      if event.type == "response.output_audio.done":
 +                        self._assistant_audio_active = False
-+                        self._assistant_audio_mute_until = time.monotonic() + self._MIC_MUTE_TAIL_S
++                        self._assistant_audio_mute_until = (
++                            time.monotonic() + self._assistant_audio_queued_s + self._MIC_MUTE_HW_LATENCY_S
++                        )
                          self.deps.movement_manager.set_speaking(False)
                          logger.debug("response completed")
  
-@@ -768,6 +782,7 @@
+@@ -768,6 +792,8 @@
  
                      if event.type == "response.created":
                          self._mark_activity("response_created")
 +                        self._assistant_audio_active = True
++                        self._assistant_audio_queued_s = 0.0
                          self.deps.movement_manager.set_speaking(True)
                          self._response_done_event.clear()
                          self._response_started_or_rejected_event.set()
-@@ -780,6 +795,8 @@
+@@ -780,6 +806,10 @@
                      if event.type == "response.done":
                          # Doesn't mean the audio is done playing
                          # Resume tracking for responses that emit no audio (text-only / tool-only).
 +                        self._assistant_audio_active = False
-+                        self._assistant_audio_mute_until = time.monotonic() + self._MIC_MUTE_TAIL_S
++                        self._assistant_audio_mute_until = (
++                            time.monotonic() + self._assistant_audio_queued_s + self._MIC_MUTE_HW_LATENCY_S
++                        )
                          self.deps.movement_manager.set_speaking(False)
                          self._response_done_event.set()
                          self._response_started_or_rejected_event.set()
-@@ -957,6 +974,9 @@
+@@ -841,6 +871,7 @@
+                     if event.type == "response.output_audio.delta":
+                         decoded_pcm_bytes = base64.b64decode(event.delta)
+                         decoded_pcm = np.frombuffer(decoded_pcm_bytes, dtype=np.int16).reshape(1, -1)
++                        self._assistant_audio_queued_s += decoded_pcm.shape[1] / self.SAMPLE_RATE
+                         self._mark_activity("assistant_audio_delta")
+                         if self._turn_user_done_at is not None and self._turn_first_audio_at is None:
+                             self._turn_first_audio_at = time.perf_counter()
+@@ -957,6 +988,9 @@
          if not self.connection:
              return
  

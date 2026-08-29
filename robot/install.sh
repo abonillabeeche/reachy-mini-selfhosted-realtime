@@ -59,13 +59,16 @@ ssh_do "sudo rm -f ${REMOTE_APP}/__pycache__/config*.pyc"
 echo "==> [5/8] Apply mic echo-suppression patch (huggingface_realtime.py)"
 # The app forwards every mic frame to the realtime server unconditionally —
 # no client-side echo suppression. Fine with the built-in speaker (paired
-# AEC), but this repo routes TTS through an external USB DAC/speaker with no
-# echo cancellation, so her own voice bleeding into the mic reads as a user
+# AEC), but this repo routes TTS through an external speaker with no echo
+# cancellation, so her own voice bleeding into the mic reads as a user
 # interruption and cuts her off mid-reply. This patch drops mic frames while
-# she's speaking, plus a tail buffer (_MIC_MUTE_TAIL_S, currently 6.0s) after
-# each response completes to cover the external speaker's output latency.
-# Tune that constant if she still self-interrupts (increase it) or takes too
-# long to start listening again after replying (decrease it).
+# she's speaking, then reopens the mic only after (queued audio duration for
+# that reply + a small fixed hardware-latency buffer, _MIC_MUTE_HW_LATENCY_S,
+# currently 2.0s) — audio is generated far faster than it plays back, so a
+# flat post-reply delay isn't enough for long replies; sizing it to the
+# reply's actual duration is. If she still self-interrupts, the speaker's
+# real output latency is probably higher than the buffer accounts for
+# (increase it); if she's slow to start listening again, decrease it.
 scp_to "${HERE}"/patches/huggingface_realtime-mic-echo-gate.patch
 ssh_do "cd ${REMOTE_APP} && \
   sudo patch -p0 -N --dry-run < /tmp/huggingface_realtime-mic-echo-gate.patch >/dev/null 2>&1 && \
