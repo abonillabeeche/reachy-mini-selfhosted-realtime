@@ -1,17 +1,12 @@
-"""Hybrid camera tool: capture a frame, ask a vision model, return text.
+"""camera_vlm tool: capture a frame, ask a separate vision model about it, return text.
 
-Overrides the built-in `camera` tool. The default behaviour returns the JPEG
-inline so the chat LLM (which must be a VLM) can see it. With this override,
-the chat LLM stays a plain text model (e.g. llama3.1:8b, which handles tool
-calling well but is not multimodal); the frame goes to a dedicated VLM
-(qwen2.5vl, llama3.2-vision, etc.) that returns a text description, which
-becomes the tool result the chat LLM speaks.
-
-Env overrides (usually set in the daemon's systemd drop-in):
-    REACHY_VLM_BASE_URL   default http://<NODE_IP>:31434/v1
-    REACHY_VLM_MODEL      default qwen2.5vl:7b
-    REACHY_VLM_TIMEOUT_S  default 90
-    REACHY_VLM_MAX_TOKENS default 220
+Named camera_vlm (not camera) because app >=1.0.0 ships a built-in `camera`
+tool that returns the raw JPEG to the chat LLM directly -- that requires the
+chat LLM itself to be vision-capable, which the self-hosted text LLM (vLLM,
+chat-completions backend) is not. This tool instead sends the frame to a
+separate vision model over an OpenAI-compatible /chat/completions endpoint
+(REACHY_VLM_BASE_URL / REACHY_VLM_MODEL) and returns its text description, so
+the main conversational LLM stays text-only and just speaks the description.
 """
 
 import base64
@@ -22,21 +17,24 @@ from typing import Any, Dict
 import httpx
 
 from reachy_mini_conversation_app.tools.core_tools import Tool, ToolDependencies
-from reachy_mini_conversation_app.camera_frame_encoding import encode_bgr_frame_as_jpeg
 
 
 logger = logging.getLogger(__name__)
 
-VLM_BASE_URL = os.environ.get("REACHY_VLM_BASE_URL", "http://127.0.0.1:11434/v1")
-VLM_MODEL = os.environ.get("REACHY_VLM_MODEL", "qwen2.5vl:7b")
+# No default endpoint -- the old Ollama VLM (10.0.0.12:31434, qwen2.5vl:7b) is
+# gone with the cluster re-platform. Set both explicitly once a vision model
+# is deployed; until then this tool fails fast with a clear error instead of
+# timing out against a dead address.
+VLM_BASE_URL = os.environ.get("REACHY_VLM_BASE_URL")
+VLM_MODEL = os.environ.get("REACHY_VLM_MODEL")
 VLM_TIMEOUT_S = float(os.environ.get("REACHY_VLM_TIMEOUT_S", "90"))
 VLM_MAX_TOKENS = int(os.environ.get("REACHY_VLM_MAX_TOKENS", "220"))
 
 
-class Camera(Tool):
-    """Take a picture with the camera and ask a vision model a question about it."""
+class CameraVLM(Tool):
+    """Take a picture with the camera and ask a question about it (uses a vision model)."""
 
-    name = "camera"
+    name = "camera_vlm"
     description = (
         "Take a picture with the camera and ask a vision model a question about what you see. "
         "Use this when the user asks what is in front of you, what they look like, what objects "
@@ -58,16 +56,18 @@ class Camera(Tool):
         if not question:
             return {"error": "question must be a non-empty string"}
 
-        logger.info("Tool call: camera question=%s", question[:120])
+        logger.info("Tool call: camera_vlm question=%s", question[:120])
+
+        if not VLM_BASE_URL or not VLM_MODEL:
+            return {"error": "No vision model configured (set REACHY_VLM_BASE_URL and REACHY_VLM_MODEL)"}
 
         if not deps.camera_enabled:
             return {"error": "Camera is disabled"}
 
-        frame = deps.reachy_mini.media.get_frame()
-        if frame is None:
+        jpeg_bytes = deps.reachy_mini.media.get_frame_jpeg()
+        if jpeg_bytes is None:
             return {"error": "No frame available"}
 
-        jpeg_bytes = encode_bgr_frame_as_jpeg(frame)
         b64 = base64.b64encode(jpeg_bytes).decode("utf-8")
 
         payload = {
@@ -77,7 +77,10 @@ class Camera(Tool):
                     "role": "user",
                     "content": [
                         {"type": "text", "text": question},
-                        {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
+                        {
+                            "type": "image_url",
+                            "image_url": {"url": f"data:image/jpeg;base64,{b64}"},
+                        },
                     ],
                 }
             ],

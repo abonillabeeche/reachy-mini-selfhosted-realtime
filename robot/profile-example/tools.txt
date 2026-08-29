@@ -11,8 +11,12 @@ lower_antennas
 raise_antennas
 wiggle_antennas
 
-# Camera routed through the vision model — see camera.py in this dir.
-camera
+# Camera routed through a separate vision model, not the built-in `camera`
+# tool (which requires the chat LLM itself to be vision-capable) — see
+# robot/external-tools/camera_vlm.py, installed globally via
+# REACHY_MINI_EXTERNAL_TOOLS_DIRECTORY (set REACHY_VLM_BASE_URL/MODEL once
+# you have a vision model deployed).
+camera_vlm
 
 # NOTE: `go_to_sleep` is intentionally NOT listed. llama3.1:8b mis-fires it on
 # ambiguous phrases like "ok, we're good for now", which puts Reachy to sleep

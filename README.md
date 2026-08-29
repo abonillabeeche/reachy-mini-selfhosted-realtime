@@ -11,6 +11,14 @@ Verified end-to-end on a **Reachy Mini Wireless** talking to a single-node
 memory). Should port to any single-GPU Kubernetes node with the NVIDIA
 runtime and Ollama.
 
+> **Note:** the diagram and Ollama references below describe this repo's
+> original reference design. The live deployment this repo has actually been
+> operated against since has diverged (multi-node cluster, vLLM instead of
+> Ollama, `chat-completions` LLM backend) — see
+> `docs/09-infrastructure-and-runbook.md` and `k8s/reachy-s2s-live/` for
+> current state. The concepts (hybrid text-LLM + VLM, local STT/LLM/TTS) still
+> apply either way.
+
 ## Architecture
 
 ```
@@ -85,9 +93,10 @@ Then talk to Reachy.
 |---|---|
 | [`image/`](image/) | Dockerfile + entrypoint for the baked s2s image. Build with `nerdctl build` on the node — no registry needed. |
 | [`k8s/`](k8s/) | Namespace, StatefulSet, PVC (via `local-path-provisioner`), Service (NodePort). Kustomize-compatible. |
-| [`robot/profile-example/`](robot/profile-example/) | A friendly generic persona (`instructions.txt`, `greeting.txt`, `tools.txt`) + the hybrid `camera.py`. Fork this for your own persona. |
-| [`robot/tools/`](robot/tools/) | Reusable custom tools: `lower_antennas`, `raise_antennas`, `wiggle_antennas`. |
-| [`robot/patches/`](robot/patches/) | `app_lifecycle-slow-wake.patch` — replace the choreographed `wake_up()` (fast, plays toudoum, wiggles 20°) with a smooth 5-second goto. |
+| [`robot/profile-example/`](robot/profile-example/) | A friendly generic persona (`instructions.txt`, `greeting.txt`, `tools.txt`). Fork this for your own persona. Note: app ≥1.0.0 needs a `profile.md` (TOML front matter + instructions) per profile — see `docs/09-infrastructure-and-runbook.md`'s recovery runbook for converting these sidecar files. |
+| [`robot/tools/`](robot/tools/) | Per-profile sidecar tools: `lower_antennas`, `raise_antennas`, `wiggle_antennas`. Currently inert on app ≥1.0.0 (not auto-loaded from a profile directory anymore) — need porting to `robot/external-tools/` like `camera_vlm` was. |
+| [`robot/external-tools/`](robot/external-tools/) | Global tools for app ≥1.0.0's `REACHY_MINI_EXTERNAL_TOOLS_DIRECTORY` mechanism. `camera_vlm.py` — the hybrid camera tool (sends frames to a separate vision model instead of the built-in vision-LLM-only `camera` tool). |
+| [`robot/patches/`](robot/patches/) | `app_lifecycle-slow-wake.patch` (smooth 5s wake instead of the choreographed `wake_up()`), `config-kokoro-voices.patch` (accept Kokoro voice names), `huggingface_realtime-mic-echo-gate.patch` (stop her self-interrupting on an external speaker with no echo cancellation). |
 | [`robot/systemd/`](robot/systemd/) | Drop-in template for the reachy-mini-daemon unit that points the app at your s2s + VLM. |
 | [`robot/install.sh`](robot/install.sh) | Idempotent one-shot installer that pushes all robot-side files. |
 | [`mac/`](mac/) | Mac control suite: the `reachy` CLI (wake/sleep, dance/sing/waddle/whistle, say/whisper, Happy Mode, mic, profiles, live mic/camera), the SwiftBar menu-bar widget, and `reachy test` self-test. See [docs/08-mac-controls.md](docs/08-mac-controls.md). |

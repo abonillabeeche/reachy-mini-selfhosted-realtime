@@ -20,23 +20,41 @@ set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 REMOTE_PROFILES=/venvs/apps_venv/lib/python3.12/site-packages/reachy_talk_data/profiles
 REMOTE_APP=/venvs/apps_venv/lib/python3.12/site-packages/reachy_mini_conversation_app
+REMOTE_EXTERNAL_TOOLS=/opt/reachy-custom/tools
 
 ssh_do() { sshpass -p "${ROBOT_PASS}" ssh -o StrictHostKeyChecking=accept-new "${ROBOT_USER}@${ROBOT_IP}" "$@"; }
 scp_to() { sshpass -p "${ROBOT_PASS}" scp -o StrictHostKeyChecking=accept-new "$@" "${ROBOT_USER}@${ROBOT_IP}:/tmp/"; }
 
-echo "==> [1/8] Sanity check SSH + sudo"
+echo "==> [1/9] Sanity check SSH + sudo"
 ssh_do 'sudo -n true' >/dev/null
 
-echo "==> [2/8] Install profile '${PROFILE}' with camera.py + custom tools"
-scp_to "${HERE}"/profile-example/*.txt "${HERE}"/profile-example/camera.py "${HERE}"/tools/*.py
+echo "==> [2/9] Install profile '${PROFILE}'"
+# NOTE: app >=1.0.0 no longer loads per-profile .py tool files from this
+# directory at all (see docs/09-infrastructure-and-runbook.md, "Custom tools
+# still inert") -- lower_antennas.py/raise_antennas.py/wiggle_antennas.py get
+# copied here for reference but won't actually be picked up until ported to
+# REACHY_MINI_EXTERNAL_TOOLS_DIRECTORY like camera_vlm.py was (step 3 below).
+scp_to "${HERE}"/profile-example/*.txt "${HERE}"/tools/*.py
 ssh_do "sudo mkdir -p ${REMOTE_PROFILES}/${PROFILE} && \
   sudo mv /tmp/instructions.txt /tmp/greeting.txt /tmp/tools.txt \
-          /tmp/camera.py /tmp/lower_antennas.py /tmp/raise_antennas.py /tmp/wiggle_antennas.py \
+          /tmp/lower_antennas.py /tmp/raise_antennas.py /tmp/wiggle_antennas.py \
           ${REMOTE_PROFILES}/${PROFILE}/ && \
   sudo chmod 0644 ${REMOTE_PROFILES}/${PROFILE}/* && \
   sudo rm -rf ${REMOTE_PROFILES}/${PROFILE}/__pycache__"
 
-echo "==> [3/8] Apply app_lifecycle slow-wake patch"
+echo "==> [3/9] Install external tools (camera_vlm) to ${REMOTE_EXTERNAL_TOOLS}"
+# Global tools directory read via REACHY_MINI_EXTERNAL_TOOLS_DIRECTORY (set in
+# the systemd drop-in below) -- app >=1.0.0's actual extension mechanism, one
+# level up from the (currently inert) per-profile .py files above. camera_vlm
+# sends frames to a separate vision model instead of the built-in `camera`
+# tool, since the self-hosted text LLM isn't vision-capable; set
+# REACHY_VLM_BASE_URL/REACHY_VLM_MODEL once you have one deployed.
+scp_to "${HERE}"/external-tools/*.py
+ssh_do "mkdir -p ${REMOTE_EXTERNAL_TOOLS} && \
+  mv /tmp/camera_vlm.py ${REMOTE_EXTERNAL_TOOLS}/ && \
+  rm -rf ${REMOTE_EXTERNAL_TOOLS}/__pycache__"
+
+echo "==> [4/9] Apply app_lifecycle slow-wake patch"
 scp_to "${HERE}"/patches/app_lifecycle-slow-wake.patch
 ssh_do "cd ${REMOTE_APP} && \
   sudo patch -p0 -N --dry-run < /tmp/app_lifecycle-slow-wake.patch >/dev/null 2>&1 && \
@@ -44,7 +62,7 @@ ssh_do "cd ${REMOTE_APP} && \
   echo '(patch already applied or file changed — skipping; re-check manually)'"
 ssh_do "sudo rm -f ${REMOTE_APP}/__pycache__/app_lifecycle*.pyc"
 
-echo "==> [4/8] Apply Kokoro-voice-allowlist patch (config.py)"
+echo "==> [5/9] Apply Kokoro-voice-allowlist patch (config.py)"
 # App >=1.0.0's HF_AVAILABLE_VOICES only lists Qwen3-TTS speaker names; our
 # self-hosted s2s backend uses Kokoro. Without this, the app substitutes an
 # unsupported voice into the session, and Kokoro raises EntryNotFoundError
@@ -56,7 +74,7 @@ ssh_do "cd ${REMOTE_APP} && \
   echo '(patch already applied or file changed — skipping; re-check manually)'"
 ssh_do "sudo rm -f ${REMOTE_APP}/__pycache__/config*.pyc"
 
-echo "==> [5/8] Apply mic echo-suppression patch (huggingface_realtime.py)"
+echo "==> [6/9] Apply mic echo-suppression patch (huggingface_realtime.py)"
 # The app forwards every mic frame to the realtime server unconditionally —
 # no client-side echo suppression. Fine with the built-in speaker (paired
 # AEC), but this repo routes TTS through an external speaker with no echo
@@ -76,7 +94,7 @@ ssh_do "cd ${REMOTE_APP} && \
   echo '(patch already applied or file changed — skipping; re-check manually)'"
 ssh_do "sudo rm -f ${REMOTE_APP}/__pycache__/huggingface_realtime*.pyc"
 
-echo "==> [6/8] Install systemd drop-in"
+echo "==> [7/9] Install systemd drop-in"
 scp_to "${HERE}"/systemd/hf-realtime.conf.template
 ssh_do "sudo mkdir -p /etc/systemd/system/reachy-mini-daemon.service.d && \
   sudo sed -e 's|__NODE_IP__|${NODE_IP}|g' -e 's|REACHY_MINI_CUSTOM_PROFILE=my-profile|REACHY_MINI_CUSTOM_PROFILE=${PROFILE}|' \
@@ -84,16 +102,15 @@ ssh_do "sudo mkdir -p /etc/systemd/system/reachy-mini-daemon.service.d && \
   sudo mv /tmp/hf-realtime.conf /etc/systemd/system/reachy-mini-daemon.service.d/hf-realtime.conf && \
   sudo systemctl daemon-reload"
 
-echo "==> [7/8] Sync app's own .env so it doesn't override the systemd env"
+echo "==> [8/9] Sync app's own .env to match (see systemd template note: not actually read in practice, kept for parity)"
 ssh_do "cat <<EOF | sudo tee ${REMOTE_APP}/.env >/dev/null
 HF_REALTIME_CONNECTION_MODE=local
 HF_REALTIME_WS_URL=ws://${NODE_IP}:31765/v1/realtime
 REACHY_MINI_CUSTOM_PROFILE=${PROFILE}
-REACHY_VLM_BASE_URL=http://${NODE_IP}:31434/v1
-REACHY_VLM_MODEL=qwen2.5vl:7b
+REACHY_MINI_EXTERNAL_TOOLS_DIRECTORY=${REMOTE_EXTERNAL_TOOLS}
 EOF"
 
-echo "==> [8/8] Install external-DAC audio routing (~/.asoundrc), if the DAC is present"
+echo "==> [9/9] Install external-DAC audio routing (~/.asoundrc), if the DAC is present"
 # The external USB DAC shows up as ALSA card id "Audio_1". Only install the
 # custom routing when that card exists — otherwise leave the stock built-in
 # speaker config alone. The file is index-independent (cards by name) and carries
@@ -108,9 +125,9 @@ else
 fi
 
 echo
-echo "Done. To activate:"
+echo "Done. To activate (a plain app restart is NOT enough -- see systemd template note):"
 echo "  sudo systemctl restart reachy-mini-daemon.service"
-echo "  # or via API: curl -X POST http://${ROBOT_IP}:8000/api/apps/restart-current-app"
+echo "  curl -X POST http://${ROBOT_IP}:8000/api/apps/start-app/reachy_mini_conversation_app"
 echo
 echo "Verify with:"
-echo "  sudo journalctl -u reachy-mini-daemon.service --since '20s ago' -f | grep -E 'profile=|voice=|realtime session initialized'"
+echo "  sudo journalctl -u reachy-mini-daemon.service --since '20s ago' -f | grep -E 'profile=|voice=|Tools to be used in conversation'"
