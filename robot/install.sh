@@ -24,10 +24,10 @@ REMOTE_APP=/venvs/apps_venv/lib/python3.12/site-packages/reachy_mini_conversatio
 ssh_do() { sshpass -p "${ROBOT_PASS}" ssh -o StrictHostKeyChecking=accept-new "${ROBOT_USER}@${ROBOT_IP}" "$@"; }
 scp_to() { sshpass -p "${ROBOT_PASS}" scp -o StrictHostKeyChecking=accept-new "$@" "${ROBOT_USER}@${ROBOT_IP}:/tmp/"; }
 
-echo "==> [1/5] Sanity check SSH + sudo"
+echo "==> [1/8] Sanity check SSH + sudo"
 ssh_do 'sudo -n true' >/dev/null
 
-echo "==> [2/5] Install profile '${PROFILE}' with camera.py + custom tools"
+echo "==> [2/8] Install profile '${PROFILE}' with camera.py + custom tools"
 scp_to "${HERE}"/profile-example/*.txt "${HERE}"/profile-example/camera.py "${HERE}"/tools/*.py
 ssh_do "sudo mkdir -p ${REMOTE_PROFILES}/${PROFILE} && \
   sudo mv /tmp/instructions.txt /tmp/greeting.txt /tmp/tools.txt \
@@ -36,7 +36,7 @@ ssh_do "sudo mkdir -p ${REMOTE_PROFILES}/${PROFILE} && \
   sudo chmod 0644 ${REMOTE_PROFILES}/${PROFILE}/* && \
   sudo rm -rf ${REMOTE_PROFILES}/${PROFILE}/__pycache__"
 
-echo "==> [3/5] Apply app_lifecycle slow-wake patch"
+echo "==> [3/8] Apply app_lifecycle slow-wake patch"
 scp_to "${HERE}"/patches/app_lifecycle-slow-wake.patch
 ssh_do "cd ${REMOTE_APP} && \
   sudo patch -p0 -N --dry-run < /tmp/app_lifecycle-slow-wake.patch >/dev/null 2>&1 && \
@@ -44,7 +44,36 @@ ssh_do "cd ${REMOTE_APP} && \
   echo '(patch already applied or file changed — skipping; re-check manually)'"
 ssh_do "sudo rm -f ${REMOTE_APP}/__pycache__/app_lifecycle*.pyc"
 
-echo "==> [4/5] Install systemd drop-in"
+echo "==> [4/8] Apply Kokoro-voice-allowlist patch (config.py)"
+# App >=1.0.0's HF_AVAILABLE_VOICES only lists Qwen3-TTS speaker names; our
+# self-hosted s2s backend uses Kokoro. Without this, the app substitutes an
+# unsupported voice into the session, and Kokoro raises EntryNotFoundError
+# trying to load it (silent — no spoken reply, just a logged error).
+scp_to "${HERE}"/patches/config-kokoro-voices.patch
+ssh_do "cd ${REMOTE_APP} && \
+  sudo patch -p0 -N --dry-run < /tmp/config-kokoro-voices.patch >/dev/null 2>&1 && \
+  sudo patch -p0 -N < /tmp/config-kokoro-voices.patch || \
+  echo '(patch already applied or file changed — skipping; re-check manually)'"
+ssh_do "sudo rm -f ${REMOTE_APP}/__pycache__/config*.pyc"
+
+echo "==> [5/8] Apply mic echo-suppression patch (huggingface_realtime.py)"
+# The app forwards every mic frame to the realtime server unconditionally —
+# no client-side echo suppression. Fine with the built-in speaker (paired
+# AEC), but this repo routes TTS through an external USB DAC/speaker with no
+# echo cancellation, so her own voice bleeding into the mic reads as a user
+# interruption and cuts her off mid-reply. This patch drops mic frames while
+# she's speaking, plus a tail buffer (_MIC_MUTE_TAIL_S, currently 6.0s) after
+# each response completes to cover the external speaker's output latency.
+# Tune that constant if she still self-interrupts (increase it) or takes too
+# long to start listening again after replying (decrease it).
+scp_to "${HERE}"/patches/huggingface_realtime-mic-echo-gate.patch
+ssh_do "cd ${REMOTE_APP} && \
+  sudo patch -p0 -N --dry-run < /tmp/huggingface_realtime-mic-echo-gate.patch >/dev/null 2>&1 && \
+  sudo patch -p0 -N < /tmp/huggingface_realtime-mic-echo-gate.patch || \
+  echo '(patch already applied or file changed — skipping; re-check manually)'"
+ssh_do "sudo rm -f ${REMOTE_APP}/__pycache__/huggingface_realtime*.pyc"
+
+echo "==> [6/8] Install systemd drop-in"
 scp_to "${HERE}"/systemd/hf-realtime.conf.template
 ssh_do "sudo mkdir -p /etc/systemd/system/reachy-mini-daemon.service.d && \
   sudo sed -e 's|__NODE_IP__|${NODE_IP}|g' -e 's|REACHY_MINI_CUSTOM_PROFILE=my-profile|REACHY_MINI_CUSTOM_PROFILE=${PROFILE}|' \
@@ -52,7 +81,7 @@ ssh_do "sudo mkdir -p /etc/systemd/system/reachy-mini-daemon.service.d && \
   sudo mv /tmp/hf-realtime.conf /etc/systemd/system/reachy-mini-daemon.service.d/hf-realtime.conf && \
   sudo systemctl daemon-reload"
 
-echo "==> [5/5] Sync app's own .env so it doesn't override the systemd env"
+echo "==> [7/8] Sync app's own .env so it doesn't override the systemd env"
 ssh_do "cat <<EOF | sudo tee ${REMOTE_APP}/.env >/dev/null
 HF_REALTIME_CONNECTION_MODE=local
 HF_REALTIME_WS_URL=ws://${NODE_IP}:31765/v1/realtime
@@ -60,6 +89,20 @@ REACHY_MINI_CUSTOM_PROFILE=${PROFILE}
 REACHY_VLM_BASE_URL=http://${NODE_IP}:31434/v1
 REACHY_VLM_MODEL=qwen2.5vl:7b
 EOF"
+
+echo "==> [8/8] Install external-DAC audio routing (~/.asoundrc), if the DAC is present"
+# The external USB DAC shows up as ALSA card id "Audio_1". Only install the
+# custom routing when that card exists — otherwise leave the stock built-in
+# speaker config alone. The file is index-independent (cards by name) and carries
+# a guard comment so the daemon's startup check never regenerates it back to the
+# built-in speaker. See robot/asoundrc for the full explanation.
+if ssh_do "aplay -l 2>/dev/null | grep -q 'Audio_1'"; then
+  scp_to "${HERE}"/asoundrc
+  ssh_do "cp -n ~/.asoundrc ~/.asoundrc.orig 2>/dev/null || true; mv /tmp/asoundrc ~/.asoundrc && \
+    /venvs/mini_daemon/bin/python -c 'from reachy_mini.media.audio_utils import check_reachymini_asoundrc as c; print(\"  asoundrc check passes:\", c())' 2>/dev/null || true"
+else
+  echo "  (no external DAC 'Audio_1' detected — skipping; audio stays on the built-in speaker)"
+fi
 
 echo
 echo "Done. To activate:"

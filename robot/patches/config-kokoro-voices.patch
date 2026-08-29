@@ -1,0 +1,13 @@
+--- config.py.orig	2026-08-28 23:28:42.596958135 +0100
++++ config.py	2026-08-28 23:28:42.796974051 +0100
+@@ -58,6 +58,10 @@
+     "Sohee",
+     "Uncle_Fu",
+     "Vivian",
++    # Kokoro voices (self-hosted s2s backend uses Kokoro TTS, not Qwen3-TTS).
++    "af_heart",
++    "af_nova",
++    "af_bella",
+ ]
+ 
+ HF_BACKEND = "huggingface"

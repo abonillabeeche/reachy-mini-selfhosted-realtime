@@ -1,0 +1,63 @@
+# Reachy Mini audio routing — CUSTOM. Send playback to the external USB DAC
+# (KM_B2 "Audio_1") → 3.5mm jack → external speaker, instead of the built-in
+# speaker on the internal "Reachy Mini Audio" USB card.
+#
+# WHY THIS FILE IS SHAPED THE WAY IT IS
+# -------------------------------------
+# On every startup the daemon (reachy_mini/daemon/app/main.py) runs
+# check_reachymini_asoundrc(): it detects the internal "Reachy Mini Audio"
+# CAPTURE card index via `arecord -l`, and if that number is NOT present as a
+# `card N` token in this file it OVERWRITES this file via write_asoundrc_to_home(),
+# which points reachymini_audio_sink back at the *internal* speaker.
+#
+# USB card indices can shuffle across power cycles (e.g. internal 0 <-> 1), so a
+# file that hardcodes `card 0` gets clobbered on any boot where the internal card
+# is not index 0 — which is exactly why audio reverted to the built-in speaker
+# after a power cycle.
+#
+# Fix, two layers so it survives index shuffles:
+#   1. Reference every card BY NAME (hw:CARD=...), never by numeric index, so the
+#      routing is correct no matter what index the kernel assigns this boot.
+#   2. List every plausible card index in the comment below so the daemon's
+#      `card\s+\d+` check ALWAYS finds a match and never regenerates this file.
+#      Card name ids: "Audio" = internal Reachy Mini Audio (mic + built-in spk),
+#      "Audio_1" = external KM_B2 USB DAC (playback only).
+# daemon-check-guard: card 0 card 1 card 2 card 3 card 4
+
+pcm.!default {
+    type hw
+    card Audio
+}
+
+ctl.!default {
+    type hw
+    card Audio
+}
+
+pcm.reachymini_audio_sink {
+    type dmix
+    ipc_key 4241
+    slave {
+        pcm "hw:CARD=Audio_1,DEV=0"
+        channels 2
+        period_size 1024
+        buffer_size 4096
+        rate 48000
+    }
+    bindings {
+        0 0
+        1 1
+    }
+}
+
+pcm.reachymini_audio_src {
+    type dsnoop
+    ipc_key 4242
+    slave {
+        pcm "hw:CARD=Audio,DEV=0"
+        channels 2
+        rate 16000
+        period_size 1024
+        buffer_size 4096
+    }
+}
