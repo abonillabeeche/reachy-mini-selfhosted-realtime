@@ -9,6 +9,7 @@ separate vision model over an OpenAI-compatible /chat/completions endpoint
 the main conversational LLM stays text-only and just speaks the description.
 """
 
+import asyncio
 import base64
 import logging
 import os
@@ -16,7 +17,9 @@ from typing import Any, Dict
 
 import httpx
 
+from reachy_mini.utils import create_head_pose
 from reachy_mini_conversation_app.tools.core_tools import Tool, ToolDependencies
+from reachy_mini_conversation_app.dance_emotion_moves import GotoQueueMove
 
 
 logger = logging.getLogger(__name__)
@@ -29,6 +32,15 @@ VLM_BASE_URL = os.environ.get("REACHY_VLM_BASE_URL")
 VLM_MODEL = os.environ.get("REACHY_VLM_MODEL")
 VLM_TIMEOUT_S = float(os.environ.get("REACHY_VLM_TIMEOUT_S", "90"))
 VLM_MAX_TOKENS = int(os.environ.get("REACHY_VLM_MAX_TOKENS", "220"))
+
+# Face tracking centers tight on the nose, which frames close-up and often
+# crops out anything below the shoulders (e.g. "what color are my pants" came
+# back "I can't quite see your pants from here"). Before taking the photo,
+# pause tracking and tilt to a fixed, wider framing angle so the shot is
+# consistent regardless of where tracking last left the head (mid-scan,
+# pitched way up at a standing user, etc.), then restore tracking after.
+AIM_PITCH_DEG = 20.0  # degrees downward from level
+AIM_SETTLE_S = 1.0
 
 
 class CameraVLM(Tool):
@@ -64,7 +76,39 @@ class CameraVLM(Tool):
         if not deps.camera_enabled:
             return {"error": "Camera is disabled"}
 
-        jpeg_bytes = deps.reachy_mini.media.get_frame_jpeg()
+        tracking_was_active = True
+        try:
+            deps.reachy_mini.stop_head_tracking()
+        except Exception:
+            logger.debug("stop_head_tracking failed (tracking may not have been active)", exc_info=True)
+            tracking_was_active = False
+
+        try:
+            current_head_pose = deps.reachy_mini.get_current_head_pose()
+            head_joints, current_antennas = deps.reachy_mini.get_current_joint_positions()
+            current_body_yaw = float(head_joints[0])
+            aim_pose = create_head_pose(0, 0, 0, 0, AIM_PITCH_DEG, 0, degrees=True)
+            deps.movement_manager.queue_move(
+                GotoQueueMove(
+                    target_head_pose=aim_pose,
+                    start_head_pose=current_head_pose,
+                    target_antennas=(0.0, 0.0),
+                    start_antennas=(current_antennas[0], current_antennas[1]),
+                    target_body_yaw=0.0,
+                    start_body_yaw=current_body_yaw,
+                    duration=AIM_SETTLE_S,
+                )
+            )
+            await asyncio.sleep(AIM_SETTLE_S + 0.2)
+
+            jpeg_bytes = deps.reachy_mini.media.get_frame_jpeg()
+        finally:
+            if tracking_was_active:
+                try:
+                    deps.reachy_mini.start_head_tracking()
+                except Exception:
+                    logger.warning("Failed to resume head tracking after camera_vlm", exc_info=True)
+
         if jpeg_bytes is None:
             return {"error": "No frame available"}
 
