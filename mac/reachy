@@ -1,5 +1,10 @@
 #!/usr/bin/env bash
 [ -f "$HOME/.config/reachy/env" ] && . "$HOME/.config/reachy/env"
+# GUI launchers (SwiftBar, Hammerspoon) run with a bare system PATH
+# (/usr/bin:/bin:/usr/sbin:/sbin) that excludes Homebrew, so brew-installed
+# tools this script shells out to (sshpass, sox/play, ffplay) silently fail
+# to resolve — add the common Homebrew bin dirs.
+export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
 # reachy — subcommand dispatcher for the local Reachy Mini helpers.
 #
 # Usage:
@@ -19,6 +24,7 @@
 #   reachy emotion [name]    # play an emotion (motion + her own audio); random if none
 #   reachy stop              # stop the current move
 #   reachy happy [start|stop|toggle|status]  # silent random background moves (~10-20s)
+#   reachy attract [start|stop|toggle|status] # play attention sound when new face detected
 #   reachy test              # run the self-test suite (motion + audio + happy)
 #   reachy status            # print motors + head pose + running app
 #   reachy volume 80         # set external-speaker (DAC) volume (0-100)
@@ -194,6 +200,9 @@ case "${1:-}" in
     ;;
   happy)
     exec "${HERE}/reachy-happy-toggle.sh" "${2:-toggle}"
+    ;;
+  attract)
+    exec "${HERE}/reachy-attract-toggle.sh" "${2:-toggle}"
     ;;
   test|selftest)
     exec "${HERE}/reachy-selftest.sh" ;;

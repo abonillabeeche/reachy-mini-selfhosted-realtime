@@ -1,5 +1,10 @@
 #!/usr/bin/env bash
 [ -f "$HOME/.config/reachy/env" ] && . "$HOME/.config/reachy/env"
+# GUI launchers (SwiftBar, Hammerspoon) run with a bare system PATH
+# (/usr/bin:/bin:/usr/sbin:/sbin) that excludes Homebrew, so brew-installed
+# tools this script shells out to (sshpass, sox/play, ffplay) silently fail
+# to resolve — add the common Homebrew bin dirs.
+export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
 # Live-listen to Reachy's microphone from a remote Mac.
 # Streams raw PCM over SSH → local `play` (from sox). Ctrl-C to stop.
 #
@@ -54,6 +59,9 @@ if [ "$NOSLEEP" != "1" ]; then
 fi
 
 restore() {
+  # Kill any lingering arecord on the robot — if we don't, it holds the mic
+  # device and blocks the GstMediaServer from restarting the camera/WebRTC pipeline.
+  rssh "pkill -x arecord 2>/dev/null" 2>/dev/null || true
   if [ "$media_released" = "1" ]; then
     echo; echo "==> Re-acquiring Reachy's mic …"
     curl -sS --max-time 10 -X POST "${BASE}/api/media/acquire" >/dev/null || true

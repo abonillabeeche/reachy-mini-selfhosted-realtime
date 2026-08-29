@@ -1,5 +1,10 @@
 #!/usr/bin/env bash
 [ -f "$HOME/.config/reachy/env" ] && . "$HOME/.config/reachy/env"
+# GUI launchers (SwiftBar, Hammerspoon) run with a bare system PATH
+# (/usr/bin:/bin:/usr/sbin:/sbin) that excludes Homebrew, so brew-installed
+# tools this script shells out to (sshpass, sox/play, ffplay) silently fail
+# to resolve — add the common Homebrew bin dirs.
+export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
 # SwiftBar plugin — Reachy Mini live status + quick actions.
 #
 # Install:
@@ -91,6 +96,13 @@ if [ -x "$HAPPY_TOGGLE" ] && "$HAPPY_TOGGLE" status 2>/dev/null | grep -q on; th
   HAPPY_ON=1
 fi
 
+# --- Attract Mode (play sound when new face detected) state ---
+ATTRACT_TOGGLE="${HOME}/bin/reachy-attract-toggle"
+ATTRACT_ON=0
+if [ -x "$ATTRACT_TOGGLE" ] && "$ATTRACT_TOGGLE" status 2>/dev/null | grep -q on; then
+  ATTRACT_ON=1
+fi
+
 # --- Compose menu-bar title: posture + mic-live indicator ---
 # pitch > 15° ≈ asleep (head folded down)
 if python3 -c "import sys; sys.exit(0 if float(sys.argv[1]) > 15 else 1)" "$PITCH" 2>/dev/null; then
@@ -98,8 +110,9 @@ if python3 -c "import sys; sys.exit(0 if float(sys.argv[1]) > 15 else 1)" "$PITC
 else
   icon="🤖"
 fi
-[ "$HAPPY_ON" = "1" ] && icon="✨"       # happy mode active
-[ "$MIC_STATE" = "[on]" ] && icon="🔴"   # mic hot — overrides
+[ "$HAPPY_ON" = "1" ]    && icon="✨"   # happy mode active
+[ "$ATTRACT_ON" = "1" ] && icon="👁"    # attract mode active
+[ "$MIC_STATE" = "[on]" ] && icon="🔴"  # mic hot — overrides
 echo "${icon} Reachy"
 
 # --- Menu ---
@@ -147,6 +160,11 @@ $(
     echo "✨ Stop Happy Mode | bash=\"${HAPPY_TOGGLE}\" param1=\"stop\" refresh=true terminal=false color=orange"
   else
     echo "✨ Start Happy Mode (quiet random moves) | bash=\"${HAPPY_TOGGLE}\" param1=\"start\" refresh=true terminal=false"
+  fi
+  if [ "$ATTRACT_ON" = "1" ]; then
+    echo "👁 Stop Attract Mode | bash=\"${ATTRACT_TOGGLE}\" param1=\"stop\" refresh=true terminal=false color=orange"
+  else
+    echo "👁 Start Attract Mode (whistle on new face) | bash=\"${ATTRACT_TOGGLE}\" param1=\"start\" refresh=true terminal=false"
   fi
 )
 ---

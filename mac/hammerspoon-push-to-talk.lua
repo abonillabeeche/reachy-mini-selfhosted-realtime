@@ -26,9 +26,21 @@ local SSH_HOST   = "reachy-mini-ptt"
 local MIC_ON  = "amixer -c 0 sset Headset,0 cap >/dev/null 2>&1; amixer -c 0 sset Headset,1 cap >/dev/null 2>&1"
 local MIC_OFF = "amixer -c 0 sset Headset,0 nocap >/dev/null 2>&1; amixer -c 0 sset Headset,1 nocap >/dev/null 2>&1"
 
+-- Hammerspoon (launched via LaunchServices, not a login shell) only sees the
+-- bare system PATH (/usr/bin:/bin:/usr/sbin:/sbin) — no Homebrew. Resolving
+-- "sshpass" through `env` silently no-ops (hs.task doesn't surface stderr),
+-- so every runMic() call was a silent failure. Find sshpass by full path.
+local function findSshpass()
+  for _, p in ipairs({ "/opt/homebrew/bin/sshpass", "/usr/local/bin/sshpass" }) do
+    if hs.fs.attributes(p) then return p end
+  end
+  return "sshpass"  -- last resort; will fail the same silent way if unresolved
+end
+local SSHPASS = findSshpass()
+
 local function runMic(cmd)
-  hs.task.new("/usr/bin/env", nil,
-    { "sshpass", "-p", ROBOT_PASS, "ssh", SSH_HOST, cmd }):start()
+  hs.task.new(SSHPASS, nil,
+    { "-p", ROBOT_PASS, "ssh", SSH_HOST, cmd }):start()
 end
 
 -- ── Hold-to-talk ────────────────────────────────────────────────

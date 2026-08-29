@@ -32,9 +32,12 @@ On the **robot** (Reachy Mini Wireless, stock Pollen software):
   sidecar `.ogg` — Reachy's own chirps/whistles). After first play they're
   cached under `~/.cache/huggingface` on the robot and work offline.
 - *(Optional, this build's hardware)* an external USB DAC (shows as ALSA card
-  `Audio_1`) wired to a `reachymini_audio_sink` dmix device in
-  `/etc/asound.conf`. All daemon audio (say/whisper/emotion sounds) routes
-  there. If you don't have the DAC, audio comes out the built-in speaker and
+  `Audio_1`) wired to a `reachymini_audio_sink` dmix device in the robot's
+  `~/.asoundrc` (installed by `robot/install.sh`; canonical copy at
+  `robot/asoundrc`). All daemon audio (say/whisper/emotion sounds) routes
+  there. That file references cards **by name** and carries a guard comment so
+  the daemon can't regenerate it back to the built-in speaker on reboot (see the
+  runbook's audio note). If you don't have the DAC, audio comes out the built-in speaker and
   the `volume`/`mute` subcommands (which target `Audio_1` over SSH) won't
   apply — use the daemon's `/api/volume` instead.
 

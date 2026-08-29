@@ -1,5 +1,10 @@
 #!/usr/bin/env bash
 [ -f "$HOME/.config/reachy/env" ] && . "$HOME/.config/reachy/env"
+# GUI launchers (SwiftBar, Hammerspoon) run with a bare system PATH
+# (/usr/bin:/bin:/usr/sbin:/sbin) that excludes Homebrew, so brew-installed
+# tools this script shells out to (sshpass, sox/play, ffplay) silently fail
+# to resolve — add the common Homebrew bin dirs.
+export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
 # Live-view Reachy's camera on a remote Mac.
 # gst-launch on Reachy captures /dev/video0 → jpeg stream → SSH → ffplay on Mac.
 # Ctrl-C to stop; the daemon's media is re-acquired automatically.

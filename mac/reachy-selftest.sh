@@ -1,5 +1,10 @@
 #!/usr/bin/env bash
 [ -f "$HOME/.config/reachy/env" ] && . "$HOME/.config/reachy/env"
+# GUI launchers (SwiftBar, Hammerspoon) run with a bare system PATH
+# (/usr/bin:/bin:/usr/sbin:/sbin) that excludes Homebrew, so brew-installed
+# tools this script shells out to (sshpass, sox/play, ffplay) silently fail
+# to resolve — add the common Homebrew bin dirs.
+export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
 # reachy-selftest — exercise every Reachy helper and report PASS/FAIL.
 #
 # Verifies:
