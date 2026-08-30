@@ -39,8 +39,32 @@ VLM_MAX_TOKENS = int(os.environ.get("REACHY_VLM_MAX_TOKENS", "220"))
 # pause tracking and tilt to a fixed, wider framing angle so the shot is
 # consistent regardless of where tracking last left the head (mid-scan,
 # pitched way up at a standing user, etc.), then restore tracking after.
-AIM_PITCH_DEG = 20.0  # degrees downward from level
-AIM_SETTLE_S = 1.0
+AIM_PITCH_DEG = 10.0  # degrees downward from level (20 -> 16 -> 10; repeatedly
+# reported as "moving too much". 10 is a gentle nod that still drops the framing
+# below the nose to catch the torso, without a big down/up sweep. If it starts
+# cropping outfits again ("can't see your pants"), nudge back toward 14.
+# Head-move duration for the aim-down and ease-back. Slowed 0.6 -> 0.85s so the
+# motion reads as a calm, deliberate nod rather than a quick "scan" -- the
+# spoken filler covers the extra time, and the ease-back overlaps the VLM
+# request (see __call__) so it doesn't serialize ahead of the inference.
+AIM_SETTLE_S = float(os.environ.get("REACHY_CAMERA_AIM_SETTLE_S", "0.85"))
+# Extra dwell AFTER the aim move's commanded duration, before grabbing the
+# frame, so the physical head has damped out its motion and the photo isn't
+# captured mid-swing. Was a flat +0.2s, which left the shutter firing while the
+# head was still settling -- the VLM flagged it ("not the clearest view"). The
+# spoken filler ("let me look...") covers this dwell so it doesn't read as
+# added latency. Only the capture waits this long; the ease-back keeps +0.2s.
+AIM_CAPTURE_EXTRA_S = float(os.environ.get("REACHY_CAMERA_CAPTURE_EXTRA_S", "0.5"))
+
+# Audible shutter "click" at the moment the frame is grabbed, so the user knows
+# the picture was actually taken (the spoken filler alone read as guessing, not
+# looking). Shipped by robot/install.sh to the path below; set REACHY_CAMERA_SHUTTER=0
+# to disable. Played through the daemon (deps.reachy_mini.media.play_sound), which
+# uploads the local file and plays it on the robot's speaker.
+SHUTTER_SOUND_ENABLED = os.environ.get("REACHY_CAMERA_SHUTTER", "1") == "1"
+SHUTTER_SOUND_PATH = os.environ.get(
+    "REACHY_CAMERA_SHUTTER_WAV", "/opt/reachy-custom/sounds/shutter.wav"
+)
 
 
 class CameraVLM(Tool):
@@ -99,9 +123,23 @@ class CameraVLM(Tool):
                     duration=AIM_SETTLE_S,
                 )
             )
-            await asyncio.sleep(AIM_SETTLE_S + 0.2)
+            # Wait the move duration PLUS a settle margin so the head is fully
+            # stopped before the shutter fires (see AIM_CAPTURE_EXTRA_S).
+            await asyncio.sleep(AIM_SETTLE_S + AIM_CAPTURE_EXTRA_S)
 
             jpeg_bytes = deps.reachy_mini.media.get_frame_jpeg()
+
+            # Fire the shutter click right as we grab the frame -- non-blocking
+            # (in a thread) so the upload+play round-trip doesn't delay the VLM
+            # request kicked off just below.
+            if jpeg_bytes is not None:
+                self._play_shutter(deps)
+
+            # Kick off the VLM request the instant we have the frame, so its
+            # (multi-second) inference overlaps the ease-back move below instead
+            # of running after it. Saves ~AIM_SETTLE_S of wall-clock per call.
+            if jpeg_bytes is not None:
+                vlm_task = asyncio.ensure_future(self._ask_vlm(jpeg_bytes, question))
         finally:
             # Ease back to wherever tracking had her before we took over, instead
             # of re-enabling tracking straight from the tilted-down aim pose --
@@ -133,6 +171,27 @@ class CameraVLM(Tool):
         if jpeg_bytes is None:
             return {"error": "No frame available"}
 
+        # vlm_task was started right after capture (overlapping the ease-back).
+        return await vlm_task
+
+    def _play_shutter(self, deps: ToolDependencies) -> None:
+        """Play the shutter click without blocking the capture path."""
+        if not SHUTTER_SOUND_ENABLED:
+            return
+
+        def _play() -> None:
+            try:
+                deps.reachy_mini.media.play_sound(SHUTTER_SOUND_PATH)
+            except Exception:
+                logger.debug("shutter play_sound failed", exc_info=True)
+
+        try:
+            asyncio.get_running_loop().run_in_executor(None, _play)
+        except Exception:
+            logger.debug("failed to schedule shutter sound", exc_info=True)
+
+    async def _ask_vlm(self, jpeg_bytes: bytes, question: str) -> Dict[str, Any]:
+        """POST the frame + question to the vision model and return its description."""
         b64 = base64.b64encode(jpeg_bytes).decode("utf-8")
 
         payload = {

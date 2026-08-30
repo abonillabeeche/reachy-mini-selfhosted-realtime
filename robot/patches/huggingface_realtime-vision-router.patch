@@ -1,0 +1,335 @@
+--- huggingface_realtime.py.orig
++++ huggingface_realtime.py
+@@ -1,3 +1,5 @@
++import os
++import re
+ import json
+ import time
+ import uuid
+@@ -65,6 +67,45 @@
+ _RESPONSE_DONE_TIMEOUT: Final[float] = 30.0
+ _RESPONSE_REJECTION_RETRY_DELAY: Final[float] = 0.5
+ 
++# Deterministic vision router: when the user asks a visual question the fast 7B
++# LLM often fails to call camera_vlm (and fabricates an answer instead). When
++# REACHY_VISION_ROUTER=1, we detect visual intent in the user's STT transcript
++# and force a camera_vlm tool call regardless of the LLM's decision.
++_VISION_INTENT_RE = re.compile(
++    r"""
++    (?:how\s+do\s+i\s+look)
++    | (?:what\s+do\s+(?:you|u)\s+(?:see|think))
++    | (?:can\s+(?:you|u)\s+see)
++    | (?:do\s+(?:you|u)\s+(?:see|like))
++    | (?:check\s+(?:out|this))
++    | (?:look\s+at\s+(?:me|this|my))
++    | (?:take\s+a\s+look)
++    | (?:what(?:'s|\s+is|\s+am\s+i)?\s+.{0,20}\b(?:wearing|holding))
++    | (?:what\s+colou?r)
++    | \b(?:outfit|shirt|dress|clothes|clothing|jacket|hat|glasses|hair|
++          wearing|holding)\b
++    """,
++    re.IGNORECASE | re.VERBOSE,
++)
++
++# Spoken immediately (out-of-band, not added to history) when a vision turn is
++# forced, so the ~several-second camera+VLM round-trip isn't dead air. Kept as a
++# per-response instruction so it doesn't fabricate a description.
++_VISION_FILLER_INSTRUCTIONS: Final[str] = (
++    "You are looking at the user through your camera RIGHT NOW to answer their "
++    "question. Say ONE short, upbeat phrase that makes clear you are looking with "
++    "your camera this moment — e.g. 'Let me take a look!', 'One sec, checking with "
++    "my camera...', or 'Looking now!'. Do NOT guess, do NOT ask what they are "
++    "wearing or holding, and do NOT describe anything yet — you do not have the "
++    "picture back. Only say that you are looking."
++)
++
++# Seconds to wait after starting camera_vlm before speaking the filler, so the
++# talking head-movement begins only AFTER the frame is captured (aim + settle +
++# shutter, i.e. AIM_SETTLE_S + capture settle in camera_vlm.py). Must exceed that
++# so she stays still for the shot.
++_VISION_FILLER_DELAY_S: Final[float] = float(os.environ.get("REACHY_VISION_FILLER_DELAY_S", "1.5"))
++
+ 
+ class InputTranscriptChunksByItem(BaseModel):
+     """Current item_id and its accumulated deltas. Only one item at a time."""
+@@ -164,6 +205,25 @@
+         self._in_flight_tool_calls: set[str] = set()
+         self._tool_batch_needs_response = False
+ 
++        # Deterministic vision router (see _VISION_INTENT_RE). Default-OFF;
++        # enable with REACHY_VISION_ROUTER=1. When on, a user transcript that
++        # looks like a visual question forces a camera_vlm tool call instead of
++        # trusting the LLM to decide (the fast 7B calls it only ~1/3 of the
++        # time and otherwise fabricates a visual answer).
++        self._vision_router_enabled: bool = (
++            os.environ.get("REACHY_VISION_ROUTER", "0") == "1"
++        )
++        self._vision_routed_item_ids: set[str] = set()
++        # True from the moment a vision turn is forced until camera_vlm returns:
++        # any response.created during this window is the server's speculative
++        # speech-stop reply (which fabricates before it can see the frame) and
++        # must be cancelled. _vision_route_expect_grounded flags the ONE
++        # response we do want -- the grounded reply _handle_tool_result triggers
++        # after the real VLM result is in.
++        self._vision_route_awaiting_tool: bool = False
++        self._vision_route_expect_grounded: bool = False
++        self._vision_route_expect_filler: bool = False
++
+         # Mic-forwarding gate: this robot plays TTS through an external USB
+         # DAC/speaker with no acoustic echo cancellation paired to it (the
+         # daemon's built-in AEC only covers the internal speaker+mic pair).
+@@ -198,6 +258,20 @@
+         """Return a valid persisted startup voice, or None."""
+         return self._resolve_backend_voice(voice, source="persisted startup voice")
+ 
++    async def _wait_for_active_response(self, timeout: float) -> bool:
++        """Wait (up to ``timeout``) for a response to become active; return whether one is.
++
++        A response is active while _response_done_event is *clear* (set on
++        response.done, cleared on response.created). Used by the vision router to
++        let the server's lagging speech-stop speculative response start so it can
++        be cancelled before we send our own filler.
++        """
++        loop = asyncio.get_event_loop()
++        deadline = loop.time() + timeout
++        while self._response_done_event.is_set() and loop.time() < deadline:
++            await asyncio.sleep(0.05)
++        return not self._response_done_event.is_set()
++
+     async def _wait_for_response_done_before_tool_result(self) -> bool:
+         """Return whether the function-call response finished before sending tool output."""
+         if self._response_done_event.is_set():
+@@ -582,6 +656,149 @@
+ 
+                 sent = True
+ 
++    @staticmethod
++    def _is_visual_query(text: str | None) -> bool:
++        """Return True if the transcript reads like a question about what the robot sees."""
++        return bool(text) and bool(_VISION_INTENT_RE.search(text))
++
++    async def _route_vision_turn(self, user_transcript: str) -> None:
++        """Force a camera_vlm tool call for a visual question.
++
++        The fast 7B LLM often fails to call camera_vlm and instead fabricates a
++        visual answer. Rather than trust it, we:
++          1. Cancel the speculative auto-response the server already started on
++             speech-stop (so it can't speak a fabricated answer).
++          2. Inject a client-side function_call item for camera_vlm, paired with
++             a fresh call_id.
++          3. Run the tool via the same background manager the normal path uses;
++             _handle_tool_result then posts the function_call_output and triggers
++             the grounded spoken reply.
++        """
++        if not self.connection:
++            return
++
++        # 1. Cancel the server's speech-stop speculative response before we speak
++        #    anything. It fabricates a visual answer before the frame exists.
++        #    It can lag up to ~2s behind the transcript, so if none is active yet
++        #    briefly wait for it to start, then cancel -- otherwise it would race
++        #    (and win) against our own filler below. Proceed on timeout.
++        if self._response_done_event.is_set():
++            await self._wait_for_active_response(timeout=1.5)
++        if not self._response_done_event.is_set():
++            try:
++                await self.connection.response.cancel()
++            except Exception as e:
++                logger.debug("Vision router: response.cancel failed (may be none active): %s", e)
++            try:
++                await asyncio.wait_for(self._response_done_event.wait(), timeout=3.0)
++            except asyncio.TimeoutError:
++                logger.debug("Vision router: timed out waiting for response.done after cancel; forcing ahead")
++                self._response_done_event.set()
++
++        if not self.connection:
++            return
++
++        # Arm suppression: from here until camera_vlm returns, any UNexpected
++        # response.created is a stray speculative reply and gets cancelled in the
++        # receive loop. The filler and grounded replies set their own expect_*
++        # flags so they're allowed through.
++        self._vision_route_awaiting_tool = True
++        self._vision_route_expect_grounded = False
++
++        # 2. The filler ("let me look...") is spoken AFTER the capture window,
++        #    not here: speaking puts her in the talking head-movement state, and
++        #    doing that during the aim+shutter moved the head while the photo was
++        #    being taken (and blurred the frame). It is scheduled as a delayed
++        #    task below (step 5) so she stays still for the shot, then talks (and
++        #    moves, which is normal) while the VLM is still thinking.
++
++        # 3. Inject the function_call item with a client-generated call_id.
++        call_id = f"call_{uuid.uuid4().hex}"
++        args_json_str = json.dumps({"question": user_transcript})
++        try:
++            await self.connection.conversation.item.create(
++                item={
++                    "type": "function_call",
++                    "name": "camera_vlm",
++                    "arguments": args_json_str,
++                    "call_id": call_id,
++                },
++            )
++        except Exception as e:
++            logger.warning("Vision router: failed to inject function_call item: %s", e)
++            self._vision_route_awaiting_tool = False
++            return
++
++        logger.info("Vision router: forcing camera_vlm call_id=%s for transcript=%r", call_id, user_transcript)
++        self._mark_activity("vision_router_forced")
++
++        # 4. Run the tool through the normal background path.
++        self._in_flight_tool_calls.add(call_id)
++        try:
++            background_tool = await self.tool_manager.start_tool(
++                call_id=call_id,
++                tool_call_routine=ToolCallRoutine(
++                    tool_name="camera_vlm",
++                    args_json_str=args_json_str,
++                    deps=self.deps,
++                ),
++                is_idle_tool_call=False,
++            )
++        except Exception as e:
++            logger.warning("Vision router: failed to start camera_vlm: %s", e)
++            self._in_flight_tool_calls.discard(call_id)
++            self._vision_route_awaiting_tool = False
++            return
++
++        await self.output_queue.put(
++            AdditionalOutputs(
++                {
++                    "role": "assistant",
++                    "content": f"🛠️ Used tool camera_vlm with args {args_json_str}. The tool is now running. Tool ID: {background_tool.tool_id}",
++                },
++            ),
++        )
++        logger.info(
++            "Vision router: started camera_vlm (id=%s, call_id=%s)",
++            background_tool.tool_id,
++            call_id,
++        )
++
++        # 5. Speak the filler only after the head has settled + the frame is
++        #    captured, so the talking head-movement never overlaps the picture.
++        asyncio.ensure_future(self._speak_vision_filler_after(_VISION_FILLER_DELAY_S))
++
++    async def _speak_vision_filler_after(self, delay_s: float) -> None:
++        """Speak the out-of-band "I'm looking" filler after the capture window.
++
++        Deferred so talking head-movement starts only after the frame is grabbed
++        (otherwise she moves, and blurs the shot, mid-capture). Skipped if the
++        tool already finished (grounded reply imminent) so a late filler cannot
++        step on the real answer.
++        """
++        try:
++            await asyncio.sleep(delay_s)
++        except asyncio.CancelledError:
++            return
++        if (
++            not self.connection
++            or not self._vision_route_awaiting_tool
++            or self._vision_route_expect_grounded
++        ):
++            return
++        self._vision_route_expect_filler = True
++        try:
++            await self._safe_response_create(
++                response={
++                    "instructions": _VISION_FILLER_INSTRUCTIONS,
++                    "conversation": "none",
++                    "output_modalities": ["audio"],
++                }
++            )
++        except Exception as e:
++            logger.debug("Vision router: failed to queue filler response: %s", e)
++            self._vision_route_expect_filler = False
++
+     async def _handle_tool_result(self, completed_tool: ToolNotification) -> None:
+         """Process the result of a tool call."""
+         if completed_tool.error is not None:
+@@ -708,10 +925,27 @@
+             # Parallel tool calls in one turn: respond once every result is in, not per tool.
+             if self._tool_batch_needs_response and not self._in_flight_tool_calls:
+                 self._tool_batch_needs_response = False
++                # This is the grounded reply for a forced vision turn -- flag it
++                # so the response.created handler lets it through instead of
++                # cancelling it as a speculative fabrication.
++                if self._vision_route_awaiting_tool:
++                    self._vision_route_expect_grounded = True
++                    self._vision_route_awaiting_tool = False
+                 await self._safe_response_create()
+ 
++            # Safety: if our forced camera_vlm finished but no grounded reply was
++            # queued (e.g. the result couldn't be submitted), clear suppression
++            # so we don't cancel the next legitimate response forever.
++            if completed_tool.tool_name == "camera_vlm" and self._vision_route_awaiting_tool:
++                logger.warning("Vision router: camera_vlm finished without a grounded reply; clearing suppression")
++                self._vision_route_awaiting_tool = False
++                self._vision_route_expect_grounded = False
++
+         except ConnectionClosedError:
+             logger.warning("Connection closed while sending tool result")
++            self._vision_route_awaiting_tool = False
++            self._vision_route_expect_grounded = False
++            self._vision_route_expect_filler = False
+             self.connection = None
+             self._response_done_event.set()
+ 
+@@ -791,6 +1025,25 @@
+                         logger.debug("response text done: %s", event.text)
+ 
+                     if event.type == "response.created":
++                        # Vision router: during a forced camera_vlm turn, the two
++                        # responses we intentionally create -- the immediate
++                        # filler and the grounded reply -- are flagged expect_*
++                        # and allowed through. Anything else while awaiting the
++                        # tool is the server's speculative speech-stop reply,
++                        # which fabricates before it can see the frame; cancel it.
++                        if self._vision_route_expect_filler:
++                            self._vision_route_expect_filler = False
++                            logger.info("Vision router: allowing filler response")
++                        elif self._vision_route_expect_grounded:
++                            self._vision_route_expect_grounded = False
++                            self._vision_route_awaiting_tool = False
++                        elif self._vision_route_awaiting_tool:
++                            logger.info("Vision router: cancelling speculative response before grounded reply")
++                            try:
++                                await self.connection.response.cancel()
++                            except Exception as e:
++                                logger.debug("Vision router: speculative cancel failed: %s", e)
++                            continue
+                         self._mark_activity("response_created")
+                         self._assistant_audio_active = True
+                         self._assistant_audio_queued_s = 0.0
+@@ -854,10 +1107,29 @@
+                         self._turn_first_audio_at = None
+                         self._in_flight_tool_calls.clear()
+                         self._tool_batch_needs_response = False
++                        # New user turn: drop any stale vision-route suppression
++                        # (the router re-arms it below if this turn is visual).
++                        self._vision_route_awaiting_tool = False
++                        self._vision_route_expect_grounded = False
++                        self._vision_route_expect_filler = False
+ 
+                         await self.output_queue.put(AdditionalOutputs({"role": "user", "content": transcript}))
+                         self._emit_transcript("user", transcript, True)
+ 
++                        # Deterministic vision router: if this is a visual
++                        # question, force a camera_vlm call rather than trusting
++                        # the LLM to decide (it often fabricates instead).
++                        item_id = getattr(event, "item_id", None)
++                        if (
++                            self._vision_router_enabled
++                            and self._is_visual_query(transcript)
++                            and item_id not in self._vision_routed_item_ids
++                        ):
++                            if item_id is not None:
++                                self._vision_routed_item_ids.add(item_id)
++                            await self._route_vision_turn(transcript)
++                            continue
++
+                     # Handle assistant transcription
+                     if event.type == "response.output_audio_transcript.done":
+                         self._mark_activity("assistant_transcript_done")

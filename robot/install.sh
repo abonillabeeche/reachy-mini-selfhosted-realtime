@@ -25,10 +25,10 @@ REMOTE_EXTERNAL_TOOLS=/opt/reachy-custom/tools
 ssh_do() { sshpass -p "${ROBOT_PASS}" ssh -o StrictHostKeyChecking=accept-new "${ROBOT_USER}@${ROBOT_IP}" "$@"; }
 scp_to() { sshpass -p "${ROBOT_PASS}" scp -o StrictHostKeyChecking=accept-new "$@" "${ROBOT_USER}@${ROBOT_IP}:/tmp/"; }
 
-echo "==> [1/9] Sanity check SSH + sudo"
+echo "==> [1/10] Sanity check SSH + sudo"
 ssh_do 'sudo -n true' >/dev/null
 
-echo "==> [2/9] Install profile '${PROFILE}'"
+echo "==> [2/10] Install profile '${PROFILE}'"
 # NOTE: app >=1.0.0 no longer loads per-profile .py tool files from this
 # directory at all (see docs/09-infrastructure-and-runbook.md, "Custom tools
 # still inert") -- lower_antennas.py/raise_antennas.py/wiggle_antennas.py get
@@ -42,7 +42,7 @@ ssh_do "sudo mkdir -p ${REMOTE_PROFILES}/${PROFILE} && \
   sudo chmod 0644 ${REMOTE_PROFILES}/${PROFILE}/* && \
   sudo rm -rf ${REMOTE_PROFILES}/${PROFILE}/__pycache__"
 
-echo "==> [3/9] Install external tools (camera_vlm) to ${REMOTE_EXTERNAL_TOOLS}"
+echo "==> [3/10] Install external tools (camera_vlm) to ${REMOTE_EXTERNAL_TOOLS}"
 # Global tools directory read via REACHY_MINI_EXTERNAL_TOOLS_DIRECTORY (set in
 # the systemd drop-in below) -- app >=1.0.0's actual extension mechanism, one
 # level up from the (currently inert) per-profile .py files above. camera_vlm
@@ -54,7 +54,13 @@ ssh_do "mkdir -p ${REMOTE_EXTERNAL_TOOLS} && \
   mv /tmp/camera_vlm.py ${REMOTE_EXTERNAL_TOOLS}/ && \
   rm -rf ${REMOTE_EXTERNAL_TOOLS}/__pycache__"
 
-echo "==> [4/9] Apply app_lifecycle slow-wake patch"
+# Shutter sound played by camera_vlm.py at capture (audible "picture taken" cue).
+# Committed pre-generated (robot/sounds/shutter.wav, a CC0 analog camera clip);
+# regenerate with `bash robot/sounds/fetch_shutter.sh` if you want to tweak it.
+scp_to "${HERE}"/sounds/shutter.wav
+ssh_do "sudo mkdir -p /opt/reachy-custom/sounds && sudo mv /tmp/shutter.wav /opt/reachy-custom/sounds/ && sudo chmod 0644 /opt/reachy-custom/sounds/shutter.wav"
+
+echo "==> [4/10] Apply app_lifecycle slow-wake patch"
 scp_to "${HERE}"/patches/app_lifecycle-slow-wake.patch
 ssh_do "cd ${REMOTE_APP} && \
   sudo patch -p0 -N --dry-run < /tmp/app_lifecycle-slow-wake.patch >/dev/null 2>&1 && \
@@ -62,7 +68,7 @@ ssh_do "cd ${REMOTE_APP} && \
   echo '(patch already applied or file changed — skipping; re-check manually)'"
 ssh_do "sudo rm -f ${REMOTE_APP}/__pycache__/app_lifecycle*.pyc"
 
-echo "==> [5/9] Apply Kokoro-voice-allowlist patch (config.py)"
+echo "==> [5/10] Apply Kokoro-voice-allowlist patch (config.py)"
 # App >=1.0.0's HF_AVAILABLE_VOICES only lists Qwen3-TTS speaker names; our
 # self-hosted s2s backend uses Kokoro. Without this, the app substitutes an
 # unsupported voice into the session, and Kokoro raises EntryNotFoundError
@@ -74,7 +80,7 @@ ssh_do "cd ${REMOTE_APP} && \
   echo '(patch already applied or file changed — skipping; re-check manually)'"
 ssh_do "sudo rm -f ${REMOTE_APP}/__pycache__/config*.pyc"
 
-echo "==> [6/9] Apply mic echo-suppression patch (huggingface_realtime.py)"
+echo "==> [6/10] Apply mic echo-suppression patch (huggingface_realtime.py)"
 # The app forwards every mic frame to the realtime server unconditionally —
 # no client-side echo suppression. Fine with the built-in speaker (paired
 # AEC), but this repo routes TTS through an external speaker with no echo
@@ -94,7 +100,25 @@ ssh_do "cd ${REMOTE_APP} && \
   echo '(patch already applied or file changed — skipping; re-check manually)'"
 ssh_do "sudo rm -f ${REMOTE_APP}/__pycache__/huggingface_realtime*.pyc"
 
-echo "==> [7/9] Install systemd drop-in"
+echo "==> [7/10] Apply deterministic vision-router patch (huggingface_realtime.py)"
+# The fast 7B text LLM calls camera_vlm only ~1/3 of the time when asked a
+# visual question ("how do I look?", "what am I wearing?") — the rest of the
+# time it fabricates a visual answer (says "blue shirt" when it's white) or
+# leaks the raw tool call as spoken text. This patch adds a robot-side router:
+# when REACHY_VISION_ROUTER=1, a user transcript matching visual intent forces
+# a camera_vlm tool call regardless of the LLM's decision — it cancels the
+# speculative auto-response, injects a function_call, runs the tool, and lets
+# the normal path feed the real VLM result back for a grounded spoken reply.
+# Default-OFF: the env flag is set in the systemd drop-in (step 8). Requires
+# camera_vlm (step 3) and its REACHY_VLM_* config to be present.
+scp_to "${HERE}"/patches/huggingface_realtime-vision-router.patch
+ssh_do "cd ${REMOTE_APP} && \
+  sudo patch -p0 -N --dry-run < /tmp/huggingface_realtime-vision-router.patch >/dev/null 2>&1 && \
+  sudo patch -p0 -N < /tmp/huggingface_realtime-vision-router.patch || \
+  echo '(patch already applied or file changed — skipping; re-check manually)'"
+ssh_do "sudo rm -f ${REMOTE_APP}/__pycache__/huggingface_realtime*.pyc"
+
+echo "==> [8/10] Install systemd drop-in"
 scp_to "${HERE}"/systemd/hf-realtime.conf.template
 ssh_do "sudo mkdir -p /etc/systemd/system/reachy-mini-daemon.service.d && \
   sudo sed -e 's|__NODE_IP__|${NODE_IP}|g' -e 's|REACHY_MINI_CUSTOM_PROFILE=my-profile|REACHY_MINI_CUSTOM_PROFILE=${PROFILE}|' \
@@ -102,7 +126,7 @@ ssh_do "sudo mkdir -p /etc/systemd/system/reachy-mini-daemon.service.d && \
   sudo mv /tmp/hf-realtime.conf /etc/systemd/system/reachy-mini-daemon.service.d/hf-realtime.conf && \
   sudo systemctl daemon-reload"
 
-echo "==> [8/9] Sync app's own .env to match (see systemd template note: not actually read in practice, kept for parity)"
+echo "==> [9/10] Sync app's own .env to match (see systemd template note: not actually read in practice, kept for parity)"
 ssh_do "cat <<EOF | sudo tee ${REMOTE_APP}/.env >/dev/null
 HF_REALTIME_CONNECTION_MODE=local
 HF_REALTIME_WS_URL=ws://${NODE_IP}:31765/v1/realtime
@@ -110,7 +134,7 @@ REACHY_MINI_CUSTOM_PROFILE=${PROFILE}
 REACHY_MINI_EXTERNAL_TOOLS_DIRECTORY=${REMOTE_EXTERNAL_TOOLS}
 EOF"
 
-echo "==> [9/9] Install external-DAC audio routing (~/.asoundrc), if the DAC is present"
+echo "==> [10/10] Install external-DAC audio routing (~/.asoundrc), if the DAC is present"
 # The external USB DAC shows up as ALSA card id "Audio_1". Only install the
 # custom routing when that card exists — otherwise leave the stock built-in
 # speaker config alone. The file is index-independent (cards by name) and carries
