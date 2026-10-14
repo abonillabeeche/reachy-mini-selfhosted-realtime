@@ -111,6 +111,13 @@ app is running)
 - `reachy volume <0-100>` / `reachy mute` / `reachy unmute` — DAC level.
 - `reachy mic on|off|toggle` / `reachy talk [secs]` — push-to-talk gate (keeps
   Reachy from hearing her own speaker).
+- `reachy warmup` — fire a 1-token request at both self-hosted LLMs (the
+  conversation text model + the vision model) so the first turn after the mic
+  opens isn't cold. Run automatically at every unmute (`mic on`, `mic toggle`
+  →on, `talk`, and the Hammerspoon push-to-talk hotkeys); debounced to once per
+  `REACHY_WARMUP_DEBOUNCE_S` (45s). Endpoints/models default to the current
+  cluster and are overridable via `REACHY_{TEXT_LLM,VLM}_{BASE_URL,MODEL}` in
+  `~/.config/reachy/env`.
 
 **Personality**
 - `reachy profile [name]` — list / switch conversation-app persona (restarts
@@ -161,9 +168,23 @@ after any change, or when something "isn't working," to localize the fault.
   still doesn't play, run `reachy test` — the audio checks pin it down.
 - **Camera dark / app won't start after `listen`/`see`/`open-control`** →
   those release daemon media; the media pipeline (incl. the `:8443` WebRTC
-  signaling server) only runs while media is *acquired*. Re-acquire with
-  `curl -X POST http://<ROBOT_IP>:8000/api/media/acquire`. See
+  signaling server) only runs while media is *acquired*. Check and fix with
+  `reachy media status` / `reachy media acquire` (or
+  `curl -X POST http://<ROBOT_IP>:8000/api/media/acquire`). See
   [troubleshooting](07-troubleshooting.md).
+- **"Wake behaves differently after using Open Reachy Control"** → the same
+  thing, and it used to be a one-way door: `reachy-open-control.sh` released
+  media so the desktop app's WebRTC could take the camera and mic, but nothing
+  handed it back when you quit the app. The daemon never re-acquires on its
+  own, so Reachy stayed blind and deaf indefinitely — and because
+  `current-app-status` still said `running`, nothing surfaced it. A `wake` on
+  top of that came up without face tracking (`tracking/enable` returns
+  `{"status":"unavailable"}` with no camera) and without the `:8443` pipeline.
+  Three fixes, all in place now: `reachy-open-control.sh` leaves a detached
+  watcher that re-acquires once `reachy-mini-control` exits; `reachy wake`
+  re-acquires and waits for `media/status.available` *before* starting the app,
+  and reports it if tracking still won't enable; and SwiftBar shows a
+  **Media:** line (plus a `⚠` in the menu-bar title) with one-click re-acquire.
 - **Emotion audio needs the DAC/media up.** `sing`/`emotion` play their `.ogg`
   through the daemon media server → `reachymini_audio_sink`. If media is
   released you get motion but no sound.

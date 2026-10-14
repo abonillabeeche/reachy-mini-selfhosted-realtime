@@ -42,6 +42,7 @@ POSE_JSON=$(curl -sS --max-time 3 "${BASE}/api/state/present_head_pose" 2>/dev/n
 MOTOR_JSON=$(curl -sS --max-time 3 "${BASE}/api/motors/status" 2>/dev/null || echo '{"mode":"unknown"}')
 VOL_JSON=$(curl -sS --max-time 3 "${BASE}/api/volume/current" 2>/dev/null || echo '{"volume":0}')
 APP_JSON=$(curl -sS --max-time 3 "${BASE}/api/apps/current-app-status" 2>/dev/null || echo 'null')
+MEDIA_JSON=$(curl -sS --max-time 3 "${BASE}/api/media/status" 2>/dev/null || echo '{}')
 
 PITCH=$(echo "$POSE_JSON" | python3 -c "import sys,json,math; d=json.load(sys.stdin); print(round(math.degrees(d.get('pitch',0)),1))")
 MODE=$(echo "$MOTOR_JSON" | python3 -c "import sys,json; print(json.load(sys.stdin).get('mode','?'))")
@@ -54,6 +55,10 @@ APP_STATE=$(echo "$APP_JSON" | python3 -c "import sys,json
 d=json.load(sys.stdin)
 if not d: print('')
 else: print(d.get('state') or '')")
+# The camera/mic/WebRTC pipeline. Quitting the Control app leaves it released,
+# and the app still reports "running" — so show it rather than let Reachy look
+# healthy while she's blind and deaf.
+MEDIA_OK=$(echo "$MEDIA_JSON" | python3 -c "import sys,json; print('1' if json.load(sys.stdin).get('available') else '0')" 2>/dev/null || echo 0)
 
 # --- mic (push-to-talk) + DAC volume state, one SSH round trip ---
 ROBOT_USER="${ROBOT_USER:-pollen}"
@@ -64,8 +69,9 @@ STATE=$(sshpass -p "$ROBOT_PASS" ssh -o StrictHostKeyChecking=accept-new -o Conn
   "m=\$(amixer -c 0 sget Headset,0 2>/dev/null | grep -oE '\[on\]|\[off\]' | head -1); \
    v=\$(amixer -c Audio_1 sget PCM 2>/dev/null | grep -oE '[0-9]+%' | head -1); \
    p=\$(grep -oE '\"profile\": *\"[^\"]*\"' ${APPDIR}/startup_settings.json 2>/dev/null | sed -E 's/.*\"([^\"]*)\"\$/\1/'); \
-   echo \"\$m|\$v|\$p\"" 2>/dev/null || echo "||")
-MIC_STATE="${STATE%%|*}"; rest="${STATE#*|}"; DAC_VOL="${rest%%|*}"; CUR_PROF="${rest#*|}"
+   s=\$(cat /opt/reachy-custom/state/sway_master 2>/dev/null); \
+   echo \"\$m|\$v|\$p|\$s\"" 2>/dev/null || echo "|||")
+IFS='|' read -r MIC_STATE DAC_VOL CUR_PROF SWAY_CUR <<< "$STATE"
 [ "$MIC_STATE" = "[on]" ] && MIC_TXT="ON (listening)" || MIC_TXT="OFF"
 [ -z "$CUR_PROF" ] && CUR_PROF="default"
 # Featured profiles (custom first); the rest listed after.
@@ -103,9 +109,25 @@ if [ -x "$ATTRACT_TOGGLE" ] && "$ATTRACT_TOGGLE" status 2>/dev/null | grep -q on
   ATTRACT_ON=1
 fi
 
+# --- Face-following (daemon head tracking) state ---
+FOLLOW_TOGGLE="${HOME}/bin/reachy-follow-toggle"
+FOLLOW_ON=0
+if [ -x "$FOLLOW_TOGGLE" ] && "$FOLLOW_TOGGLE" status 2>/dev/null | grep -q on; then
+  FOLLOW_ON=1
+fi
+[ -z "${SWAY_CUR:-}" ] && SWAY_CUR="0.3"
+
 # --- Compose menu-bar title: posture + mic-live indicator ---
-# pitch > 15° ≈ asleep (head folded down)
-if python3 -c "import sys; sys.exit(0 if float(sys.argv[1]) > 15 else 1)" "$PITCH" 2>/dev/null; then
+# Sleep is a *state*, not a pose: `reachy sleep` stops the app and disables the
+# motors. Judge it by those. Pitch alone is a bad proxy — her idle animation
+# sweeps past 25°, so a pitch-only test flashes 💤 at a wide-awake robot right
+# after a successful Wake. Pitch only breaks the tie when motors are on but no
+# app is running (e.g. folded by hand, or mid-restart).
+if [ "$MODE" != "enabled" ]; then
+  icon="💤"
+elif [ "$APP_STATE" = "running" ]; then
+  icon="🤖"
+elif python3 -c "import sys; sys.exit(0 if float(sys.argv[1]) > 15 else 1)" "$PITCH" 2>/dev/null; then
   icon="💤"
 else
   icon="🤖"
@@ -113,7 +135,10 @@ fi
 [ "$HAPPY_ON" = "1" ]    && icon="✨"   # happy mode active
 [ "$ATTRACT_ON" = "1" ] && icon="👁"    # attract mode active
 [ "$MIC_STATE" = "[on]" ] && icon="🔴"  # mic hot — overrides
-echo "${icon} Reachy"
+# Awake but with media released = blind/deaf; flag it, the app still says "running".
+warn=""
+[ "$MEDIA_OK" = "0" ] && [ "$APP_STATE" = "running" ] && warn=" ⚠"
+echo "${icon} Reachy${warn}"
 
 # --- Menu ---
 cat <<EOF
@@ -127,6 +152,13 @@ Speaker (DAC): ${DAC_VOL:-?} | color=gray disabled=true
 Mic:    ${MIC_TXT} | color=gray disabled=true
 Personality: ${CUR_PROF} | color=gray disabled=true
 App:    ${APP} (${APP_STATE}) | color=gray disabled=true
+$(
+  if [ "$MEDIA_OK" = "1" ]; then
+    echo "Media:  camera+mic up | color=gray disabled=true"
+  else
+    echo "Media:  RELEASED — blind/deaf, tap to fix | bash=\"${REACHY_CLI}\" param1=\"media\" param2=\"acquire\" refresh=true terminal=false color=red"
+  fi
+)
 ---
 🎭 Personality: ${CUR_PROF} | color=gray
 ${PERSONALITY_MENU}
@@ -145,6 +177,9 @@ $(
 ---
 🗣 Speak | bash="${REACHY_CLI}" param1="say-prompt" refresh=true terminal=false
 🤫 Whisper… | bash="${REACHY_CLI}" param1="whisper-prompt" refresh=true terminal=false
+---
+🙂 Enroll a face… | bash="${REACHY_CLI}" param1="enroll-prompt" refresh=false terminal=false
+👤 Who is this? (test) | bash="${REACHY_CLI}" param1="identify-prompt" refresh=false terminal=false
 ---
 🎪 Actions | color=gray
 --🪩 Dance | bash="/bin/bash" param1="-c" param2="nohup ${REACHY_CLI} dance >/dev/null 2>&1 &" refresh=false terminal=false
@@ -183,6 +218,26 @@ $(
   if [ -d "/Applications/Reachy Mini Control.app" ] && [ -x "$OPEN_CTRL" ]; then
     echo "📷 Open Reachy Control (stops listen, frees mic) | bash=\"$OPEN_CTRL\" refresh=true terminal=false"
   fi
+)
+---
+🧭 Head | color=gray
+$(
+  if [ "$FOLLOW_ON" = "1" ]; then
+    echo "--🎯 Following: ON — tap to stop | bash=\"${REACHY_CLI}\" param1=\"follow\" param2=\"stop\" refresh=true terminal=false color=green"
+  else
+    echo "--🎯 Following: OFF — tap to follow my face | bash=\"${REACHY_CLI}\" param1=\"follow\" param2=\"start\" refresh=true terminal=false"
+  fi
+)
+--Talking sway: ${SWAY_CUR} | color=gray
+$(
+  for pair in "Still:0" "Nearly still:0.3" "Subtle:0.6" "Lively:1.0" "Vendor:1.5"; do
+    lbl="${pair%%:*}"; val="${pair##*:}"
+    if [ "${SWAY_CUR}" = "$val" ]; then
+      echo "----✓ ${lbl} (${val}) | color=green refresh=false terminal=false"
+    else
+      echo "----${lbl} (${val}) | bash=\"${REACHY_CLI}\" param1=\"sway\" param2=\"${val}\" refresh=true terminal=false"
+    fi
+  done
 )
 ---
 Volume | color=gray disabled=true

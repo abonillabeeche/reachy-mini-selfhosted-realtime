@@ -19,6 +19,29 @@ if ! curl -sS --max-time 5 -o /dev/null "${BASE}/api/daemon/status"; then
   echo "!! Daemon not reachable. Is Reachy powered on?"; exit 1
 fi
 
+# The Control app and `reachy listen` release the daemon's media pipeline —
+# camera, mic and the :8443 WebRTC signalling server. `listen` re-acquires on
+# exit; the Control app has no such hook in the daemon, so a crash or a quit
+# that outruns the watcher in reachy-open-control.sh leaves it released. Waking
+# into that gives a "running" app that is blind and deaf, and makes the
+# tracking/enable at the end return "unavailable" — so re-acquire first.
+ensure_media() {
+  local i
+  media_available && return 0
+  echo "==> Media released (camera/mic/WebRTC down) — re-acquiring …"
+  curl -sS --max-time 15 -X POST "${BASE}/api/media/acquire" >/dev/null 2>&1 || true
+  for i in $(seq 1 10); do
+    sleep 1
+    media_available && return 0
+  done
+  return 1
+}
+
+media_available() {
+  curl -sS --max-time 5 "${BASE}/api/media/status" 2>/dev/null | \
+    python3 -c "import sys,json; sys.exit(0 if json.load(sys.stdin).get('available') else 1)" 2>/dev/null
+}
+
 # Wait up to 30 s for the conversation app to reach "running" state.
 wait_app_running() {
   local i state
@@ -41,6 +64,9 @@ if [ "$RUNNING" = "running" ]; then
   curl -sS --max-time 15 -X POST "${BASE}/api/apps/stop-current-app" >/dev/null 2>&1 || true
   sleep 5   # let the goto_sleep shutdown sequence finish
 fi
+
+MEDIA_OK=1
+ensure_media || MEDIA_OK=0
 
 # Head servo is now free. Enable motors and pre-lift before starting the app,
 # so the app sees Reachy already upright and skips its own wake movement.
@@ -72,7 +98,15 @@ curl -sS --max-time 5 -X POST "${BASE}/api/volume/set" \
 # Enable face tracking AFTER the app is fully initialized — the app's own
 # startup sequence may reset tracking state, so enabling it too early has no effect.
 echo "==> Re-enabling face tracking (so she follows faces while awake) …"
-curl -sS --max-time 5 -X POST "${BASE}/api/media/tracking/enable" >/dev/null 2>&1 || true
+TRACK=$(curl -sS --max-time 5 -X POST "${BASE}/api/media/tracking/enable" \
+  -H "Content-Type: application/json" -d '{"weight":1.0}' 2>/dev/null || true)
+if echo "$TRACK" | grep -q '"enabled": *true'; then
+  # Keep the `reachy follow` / SwiftBar cache honest — wake just turned it on.
+  echo on > "${TMPDIR:-/tmp}/reachy-follow.state"
+else
+  echo "    !! Face tracking not enabled — ${TRACK:-no response}"
+  [ "$MEDIA_OK" = "0" ] && echo "       (media never came back; try: reachy media acquire)"
+fi
 
 sleep 2
 PITCH=$(curl -sS --max-time 5 "${BASE}/api/state/present_head_pose" | \

@@ -25,10 +25,10 @@ REMOTE_EXTERNAL_TOOLS=/opt/reachy-custom/tools
 ssh_do() { sshpass -p "${ROBOT_PASS}" ssh -o StrictHostKeyChecking=accept-new "${ROBOT_USER}@${ROBOT_IP}" "$@"; }
 scp_to() { sshpass -p "${ROBOT_PASS}" scp -o StrictHostKeyChecking=accept-new "$@" "${ROBOT_USER}@${ROBOT_IP}:/tmp/"; }
 
-echo "==> [1/10] Sanity check SSH + sudo"
+echo "==> [1/11] Sanity check SSH + sudo"
 ssh_do 'sudo -n true' >/dev/null
 
-echo "==> [2/10] Install profile '${PROFILE}'"
+echo "==> [2/11] Install profile '${PROFILE}'"
 # NOTE: app >=1.0.0 no longer loads per-profile .py tool files from this
 # directory at all (see docs/09-infrastructure-and-runbook.md, "Custom tools
 # still inert") -- lower_antennas.py/raise_antennas.py/wiggle_antennas.py get
@@ -42,7 +42,7 @@ ssh_do "sudo mkdir -p ${REMOTE_PROFILES}/${PROFILE} && \
   sudo chmod 0644 ${REMOTE_PROFILES}/${PROFILE}/* && \
   sudo rm -rf ${REMOTE_PROFILES}/${PROFILE}/__pycache__"
 
-echo "==> [3/10] Install external tools (camera_vlm) to ${REMOTE_EXTERNAL_TOOLS}"
+echo "==> [3/11] Install external tools (camera_vlm) to ${REMOTE_EXTERNAL_TOOLS}"
 # Global tools directory read via REACHY_MINI_EXTERNAL_TOOLS_DIRECTORY (set in
 # the systemd drop-in below) -- app >=1.0.0's actual extension mechanism, one
 # level up from the (currently inert) per-profile .py files above. camera_vlm
@@ -60,7 +60,15 @@ ssh_do "mkdir -p ${REMOTE_EXTERNAL_TOOLS} && \
 scp_to "${HERE}"/sounds/shutter.wav
 ssh_do "sudo mkdir -p /opt/reachy-custom/sounds && sudo mv /tmp/shutter.wav /opt/reachy-custom/sounds/ && sudo chmod 0644 /opt/reachy-custom/sounds/shutter.wav"
 
-echo "==> [4/10] Apply app_lifecycle slow-wake patch"
+# Canned "Let me take a look!" clip the vision router plays after the shutter,
+# covering the camera+VLM round-trip. It's a FIXED clip on purpose: the s2s
+# backend ignores per-response instruction overrides, so an LLM-spoken filler
+# fabricated a full wrong visual answer before the real VLM result was back.
+# Regenerate/retune with `bash robot/sounds/make_vision_filler.sh` (macOS `say`).
+scp_to "${HERE}"/sounds/vision-filler.wav
+ssh_do "sudo mv /tmp/vision-filler.wav /opt/reachy-custom/sounds/ && sudo chmod 0644 /opt/reachy-custom/sounds/vision-filler.wav"
+
+echo "==> [4/11] Apply app_lifecycle slow-wake patch"
 scp_to "${HERE}"/patches/app_lifecycle-slow-wake.patch
 ssh_do "cd ${REMOTE_APP} && \
   sudo patch -p0 -N --dry-run < /tmp/app_lifecycle-slow-wake.patch >/dev/null 2>&1 && \
@@ -68,7 +76,7 @@ ssh_do "cd ${REMOTE_APP} && \
   echo '(patch already applied or file changed — skipping; re-check manually)'"
 ssh_do "sudo rm -f ${REMOTE_APP}/__pycache__/app_lifecycle*.pyc"
 
-echo "==> [5/10] Apply Kokoro-voice-allowlist patch (config.py)"
+echo "==> [5/11] Apply Kokoro-voice-allowlist patch (config.py)"
 # App >=1.0.0's HF_AVAILABLE_VOICES only lists Qwen3-TTS speaker names; our
 # self-hosted s2s backend uses Kokoro. Without this, the app substitutes an
 # unsupported voice into the session, and Kokoro raises EntryNotFoundError
@@ -80,7 +88,7 @@ ssh_do "cd ${REMOTE_APP} && \
   echo '(patch already applied or file changed — skipping; re-check manually)'"
 ssh_do "sudo rm -f ${REMOTE_APP}/__pycache__/config*.pyc"
 
-echo "==> [6/10] Apply mic echo-suppression patch (huggingface_realtime.py)"
+echo "==> [6/11] Apply mic echo-suppression patch (huggingface_realtime.py)"
 # The app forwards every mic frame to the realtime server unconditionally —
 # no client-side echo suppression. Fine with the built-in speaker (paired
 # AEC), but this repo routes TTS through an external speaker with no echo
@@ -100,7 +108,7 @@ ssh_do "cd ${REMOTE_APP} && \
   echo '(patch already applied or file changed — skipping; re-check manually)'"
 ssh_do "sudo rm -f ${REMOTE_APP}/__pycache__/huggingface_realtime*.pyc"
 
-echo "==> [7/10] Apply deterministic vision-router patch (huggingface_realtime.py)"
+echo "==> [7/11] Apply deterministic vision-router patch (huggingface_realtime.py)"
 # The fast 7B text LLM calls camera_vlm only ~1/3 of the time when asked a
 # visual question ("how do I look?", "what am I wearing?") — the rest of the
 # time it fabricates a visual answer (says "blue shirt" when it's white) or
@@ -118,7 +126,79 @@ ssh_do "cd ${REMOTE_APP} && \
   echo '(patch already applied or file changed — skipping; re-check manually)'"
 ssh_do "sudo rm -f ${REMOTE_APP}/__pycache__/huggingface_realtime*.pyc"
 
-echo "==> [8/10] Install systemd drop-in"
+# Enroll router (idempotent post-processor). "enroll me, I'm <name>" must be
+# force-routed to enroll_face — otherwise the fast 7B narrates the capture in
+# text and that narration self-echoes into the vision router as a camera_vlm
+# turn, so enrollment never runs and nothing is saved. Layered as a script (not
+# a diff) so it survives the identify router also being a live edit; it skips
+# gracefully if the identify router anchor isn't present. See docs/11.
+scp_to "${HERE}"/patches/add-enroll-router.py
+ssh_do "sudo /venvs/apps_venv/bin/python /tmp/add-enroll-router.py ${REMOTE_APP}/huggingface_realtime.py && \
+  sudo /venvs/apps_venv/bin/python -m py_compile ${REMOTE_APP}/huggingface_realtime.py"
+# Router dedupe fix (idempotent). A fast LLM commits its own duplicate of the
+# forced tool call before the router can cancel it; the dropped duplicate then
+# never gets an output and s2s rejects the grounded reply with
+# function_call_output_pending (forced turn -> silence). Answers those calls
+# with the forced result on that error, then retries the reply.
+scp_to "${HERE}"/patches/fix-router-dropped-call-pending.py
+ssh_do "sudo /venvs/apps_venv/bin/python /tmp/fix-router-dropped-call-pending.py ${REMOTE_APP}/huggingface_realtime.py && \
+  sudo /venvs/apps_venv/bin/python -m py_compile ${REMOTE_APP}/huggingface_realtime.py"
+ssh_do "sudo rm -f ${REMOTE_APP}/__pycache__/huggingface_realtime*.pyc"
+
+echo "==> [8/11] Apply daemon head-motion tuning patches (tracking smoothing + live sway)"
+# These patch the DAEMON venv (reachy_mini), not the app. Two things:
+#  1) face_tracking.py — gentler _AdaptiveCenterFilter (lower alphas, wider
+#     dead-zone) so the head eases onto a face instead of snapping ("moves
+#     heavily").
+#  2) speech_tapper.py — the talking-sway master amplitude now defaults to
+#     0.3 (nearly still, was 1.5) AND is live-tunable: it re-reads
+#     /opt/reachy-custom/state/sway_master at the start of each spoken reply,
+#     so `reachy sway <v>` / the SwiftBar "Head" menu change it with no restart.
+#     IMPORTANT: this must be patched in BOTH the daemon venv AND the app venv.
+#     Under the LOCAL backend (HF_REALTIME_CONNECTION_MODE=local) the SDK-side
+#     wobbler in the *app* venv is the one actually driving the head, so a
+#     daemon-only patch is a no-op for the sway the user hears.
+#  3) backend/abstract.py — lower the head-tracking easing alpha 0.15 -> 0.06 so
+#     face-following eases onto the target instead of snapping ("aggressive").
+# All need the daemon + app restart at the end of this script to load.
+DAEMON=/venvs/mini_daemon/lib/python3.12/site-packages/reachy_mini
+APP_RM=/venvs/apps_venv/lib/python3.12/site-packages/reachy_mini
+ssh_do "sudo mkdir -p /opt/reachy-custom/state && \
+  sudo chown ${ROBOT_USER}:${ROBOT_USER} /opt/reachy-custom/state && \
+  { [ -f /opt/reachy-custom/state/sway_master ] || printf '0.3\n' > /opt/reachy-custom/state/sway_master; } && \
+  chmod 0644 /opt/reachy-custom/state/sway_master"
+scp_to "${HERE}"/patches/face_tracking-smoothing.patch "${HERE}"/patches/speech_tapper-sway-tunable.patch
+ssh_do "cd ${DAEMON}/vision && \
+  sudo patch -p0 -N --dry-run < /tmp/face_tracking-smoothing.patch >/dev/null 2>&1 && \
+  sudo patch -p0 -N < /tmp/face_tracking-smoothing.patch || \
+  echo '(face_tracking patch already applied or file changed — skipping)'"
+# speech_tapper: patch the daemon copy AND the app copy (see note 2 above).
+for _mdir in "${DAEMON}/motion" "${APP_RM}/motion"; do
+  ssh_do "cd ${_mdir} && \
+    sudo patch -p0 -N --dry-run < /tmp/speech_tapper-sway-tunable.patch >/dev/null 2>&1 && \
+    sudo patch -p0 -N < /tmp/speech_tapper-sway-tunable.patch || \
+    echo '(speech_tapper patch already applied or file changed in ${_mdir} — skipping)'"
+done
+# tracking easing alpha (idempotent sed; only the tracking knob, not other 0.15s).
+ssh_do "sudo sed -i 's/self\._tracking_alpha = 0\.15/self._tracking_alpha = 0.06/' \
+  ${DAEMON}/daemon/backend/abstract.py && \
+  grep -q 'self._tracking_alpha = 0.06' ${DAEMON}/daemon/backend/abstract.py && \
+  echo 'tracking_alpha set to 0.06' || echo '(tracking_alpha already tuned or line changed)'"
+# SDK >=1.11.0 adds a fixed +15 deg downward pitch trim to every tracking target
+# (_TRACKING_PITCH_TRIM_RAD, upstream #1399). On our desk setup that pushes the aim
+# out of the IK workspace ("Collision detected or head pose not achievable"), the
+# face drops out of frame, tracking recenters after 2 s and re-acquires -> the head
+# repeatedly slams to the bottom. Zero it (no-op on SDKs without the constant).
+ssh_do "sudo sed -i 's/^_TRACKING_PITCH_TRIM_RAD = float(np\.radians(15\.0))/_TRACKING_PITCH_TRIM_RAD = float(np.radians(0.0))/' \
+  ${DAEMON}/daemon/backend/abstract.py && \
+  { grep -q '^_TRACKING_PITCH_TRIM_RAD = float(np.radians(0.0))' ${DAEMON}/daemon/backend/abstract.py && \
+    echo 'tracking pitch trim set to 0'; } || echo '(no tracking pitch trim in this SDK, or line changed)'"
+ssh_do "sudo rm -f ${DAEMON}/vision/__pycache__/face_tracking*.pyc \
+  ${DAEMON}/motion/__pycache__/speech_tapper*.pyc \
+  ${APP_RM}/motion/__pycache__/speech_tapper*.pyc \
+  ${DAEMON}/daemon/backend/__pycache__/abstract*.pyc"
+
+echo "==> [9/11] Install systemd drop-in"
 scp_to "${HERE}"/systemd/hf-realtime.conf.template
 ssh_do "sudo mkdir -p /etc/systemd/system/reachy-mini-daemon.service.d && \
   sudo sed -e 's|__NODE_IP__|${NODE_IP}|g' -e 's|REACHY_MINI_CUSTOM_PROFILE=my-profile|REACHY_MINI_CUSTOM_PROFILE=${PROFILE}|' \
@@ -126,7 +206,7 @@ ssh_do "sudo mkdir -p /etc/systemd/system/reachy-mini-daemon.service.d && \
   sudo mv /tmp/hf-realtime.conf /etc/systemd/system/reachy-mini-daemon.service.d/hf-realtime.conf && \
   sudo systemctl daemon-reload"
 
-echo "==> [9/10] Sync app's own .env to match (see systemd template note: not actually read in practice, kept for parity)"
+echo "==> [10/11] Sync app's own .env to match (see systemd template note: not actually read in practice, kept for parity)"
 ssh_do "cat <<EOF | sudo tee ${REMOTE_APP}/.env >/dev/null
 HF_REALTIME_CONNECTION_MODE=local
 HF_REALTIME_WS_URL=ws://${NODE_IP}:31765/v1/realtime
@@ -134,7 +214,7 @@ REACHY_MINI_CUSTOM_PROFILE=${PROFILE}
 REACHY_MINI_EXTERNAL_TOOLS_DIRECTORY=${REMOTE_EXTERNAL_TOOLS}
 EOF"
 
-echo "==> [10/10] Install external-DAC audio routing (~/.asoundrc), if the DAC is present"
+echo "==> [11/11] Install external-DAC audio routing (~/.asoundrc), if the DAC is present"
 # The external USB DAC shows up as ALSA card id "Audio_1". Only install the
 # custom routing when that card exists — otherwise leave the stock built-in
 # speaker config alone. The file is index-independent (cards by name) and carries

@@ -1,0 +1,16 @@
+--- face_tracking.py.orig	2026-09-01 20:40:50.449957899 +0100
++++ face_tracking.py	2026-09-01 20:40:50.521956086 +0100
+@@ -44,10 +44,10 @@
+ class _AdaptiveCenterFilter:
+     """Internal face-center smoother with fixed tracking parameters."""
+ 
+-    _ALPHA = 0.3
+-    _FAST_ALPHA = 0.6
++    _ALPHA = 0.18
++    _FAST_ALPHA = 0.35
+     _MOVEMENT_THRESHOLD = 0.15
+-    _DEAD_ZONE = 0.02
++    _DEAD_ZONE = 0.03
+ 
+     def __init__(self) -> None:
+         self._value: NDArray[np.float64] | None = None

@@ -1,0 +1,74 @@
+--- speech_tapper.py.orig	2026-09-01 20:40:50.429958403 +0100
++++ speech_tapper.py	2026-09-01 20:40:50.521956086 +0100
+@@ -9,6 +9,7 @@
+ from __future__ import annotations
+ 
+ import math
++import os
+ 
+ import numpy as np
+ from numpy.typing import NDArray
+@@ -19,7 +20,35 @@
+ FRAME_MS = 20
+ HOP_MS = 50
+ 
+-SWAY_MASTER = 1.5
++# Talking head-sway master amplitude: one multiplier applied to every sway axis
++# (see ``feed``). Dialed down from the vendor default of 1.5 so the head stays
++# nearly still while speaking. Live-tunable WITHOUT a daemon restart: write a
++# float to ``REACHY_SWAY_MASTER_FILE`` and it is picked up on the next spoken
++# utterance (a fresh SwayRollRT is created per turn by the HeadWobbler).
++SWAY_MASTER_DEFAULT = float(os.environ.get("REACHY_SWAY_MASTER", "0.3"))
++SWAY_MASTER_FILE = os.environ.get(
++    "REACHY_SWAY_MASTER_FILE", "/opt/reachy-custom/state/sway_master"
++)
++SWAY_MASTER_MAX = 3.0
++
++
++def _read_sway_master() -> float:
++    """Effective sway master: the state file if present and valid, else default."""
++    try:
++        with open(SWAY_MASTER_FILE) as fh:
++            value = float(fh.read().strip())
++    except Exception:
++        return SWAY_MASTER_DEFAULT
++    if value < 0.0:
++        return 0.0
++    if value > SWAY_MASTER_MAX:
++        return SWAY_MASTER_MAX
++    return value
++
++
++# Module-level snapshot for any external readers; the live per-utterance value
++# is read into each SwayRollRT (see __init__/reset).
++SWAY_MASTER = _read_sway_master()
+ SENS_DB_OFFSET = +4.0
+ VAD_DB_ON = -35.0
+ VAD_DB_OFF = -45.0
+@@ -87,6 +116,8 @@
+         """Initialize state with random oscillator phases."""
+         self._seed = int(rng_seed)
+         self.sample_rate = int(sample_rate)
++        # Per-utterance snapshot of the (live-tunable) sway master amplitude.
++        self._master = _read_sway_master()
+         self.frame = int(self.sample_rate * FRAME_MS / 1000)
+         self.hop = int(self.sample_rate * HOP_MS / 1000)
+         # Rolling analysis window: only the most recent ``frame`` samples are ever
+@@ -124,6 +155,8 @@
+         self.sway_up = 0
+         self.sway_down = 0
+         self.t = 0.0
++        # Re-read the live sway master so SwiftBar changes apply next turn.
++        self._master = _read_sway_master()
+ 
+     def feed(self, pcm: NDArray[np.float32]) -> list[dict[str, float]]:
+         """Stream in a float32 mono PCM chunk; returns sway dicts (one per hop).
+@@ -192,7 +225,7 @@
+             elif self.sway_env > 1.0:
+                 self.sway_env = 1.0
+ 
+-            loud = _loudness_gain(db) * SWAY_MASTER
++            loud = _loudness_gain(db) * self._master
+             env = self.sway_env
+             self.t += HOP_MS / 1000.0
+ 

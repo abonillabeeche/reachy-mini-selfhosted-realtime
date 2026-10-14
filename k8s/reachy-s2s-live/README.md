@@ -8,7 +8,7 @@ reverse-engineer it from scratch. See the "GPU cluster re-platformed" note in
 `k8s/statefulset.yaml`.
 
 - **Cluster:** `nvidia-dgx-orin` (Rancher-managed, 5 nodes: `agx-orin-1/2`,
-  `jetson`, `nvidia-spark-1/2`). Kubeconfig: `~/claude/nvidia-dgx-orin-kubeconfig.yaml`
+  `jetson`, `nvidia-spark-1/2`). Kubeconfig: `~/claude/dgx-spark/nvidia-dgx-orin-kubeconfig.yaml`
   on the Mac (not in this repo — ask for it if missing).
 - **Namespace:** `reachy-s2s`. Runs on the two `node.class=agx` nodes only
   (Jetson AGX Orin), never the DGX Spark nodes (those run vLLM).
@@ -49,6 +49,15 @@ reverse-engineer it from scratch. See the "GPU cluster re-platformed" note in
    `livenessProbe` with no startup grace — the from-scratch bootstrap was
    getting killed mid-install every restart, before `/pip-site` ever got a
    chance to populate, so it never once succeeded in ~14h/51 restarts.
+6. **Kokoro auto language/voice switch disabled (2026-08-31)** —
+   `speech_to_speech/TTS/kokoro_handler.py` normally re-detects the spoken
+   language every turn and swaps Kokoro's whole voice/accent to match (see
+   `docs/07-troubleshooting.md` "goes full Italian"); a Spanish utterance
+   occasionally got mis-detected and answered in Italian. `run.sh` now
+   regex-patches both call sites (`_process_mlx`, `_process_kokoro`) after
+   install to lock `lang_code`/voice to the configured English one always,
+   logging the detected language at `debug` instead of switching to it. Runs
+   on every start (not gated by `INSTALL_MARK`) and is idempotent.
 
 ## Known cosmetic drift
 

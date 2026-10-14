@@ -68,6 +68,50 @@ fi
 # Sanity: confirm torch sees the Tegra GPU before launching the pipeline.
 python3 -c "import torch; print('torch', torch.__version__, 'cuda', torch.cuda.is_available(), torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'NO-CUDA')"
 
+# speech-to-speech's Kokoro handler auto-switches TTS voice/accent to match
+# whatever language it detects each turn (e.g. English -> Italian if a turn is
+# mis-detected) -- see docs/07-troubleshooting.md "goes full Italian". We want
+# Reachy locked to one English voice always; runs on every start (not gated by
+# INSTALL_MARK) so it re-applies even after a from-scratch reinstall, and is
+# idempotent (the target string only exists pre-patch).
+KOKORO_HANDLER=/pip-site/lib/python3.10/site-packages/speech_to_speech/TTS/kokoro_handler.py
+if [ -f "$KOKORO_HANDLER" ] && grep -q 'new_lang_code = WHISPER_LANGUAGE_TO_KOKORO_LANG.get(language_code, self.lang_code)' "$KOKORO_HANDLER"; then
+  python3 - "$KOKORO_HANDLER" <<'PYEOF'
+import re
+import sys
+
+path = sys.argv[1]
+src = open(path).read()
+# The two call sites (_process_mlx, _process_kokoro) indent this line
+# differently (one's nested inside a `with` block) -- capture and reuse each
+# site's own indentation rather than hardcoding it, or the other site ends up
+# with mismatched (syntax-breaking) indentation.
+pattern = re.compile(
+    r"^([ \t]+)new_lang_code = WHISPER_LANGUAGE_TO_KOKORO_LANG\.get\(language_code, self\.lang_code\)$",
+    re.MULTILINE,
+)
+
+
+def _replace(m: "re.Match[str]") -> str:
+    indent = m.group(1)
+    return (
+        f"{indent}new_lang_code = self.lang_code  # REACHY: English locked, auto voice-switch disabled\n"
+        f"{indent}_detected_lang_code = WHISPER_LANGUAGE_TO_KOKORO_LANG.get(language_code, self.lang_code)\n"
+        f"{indent}if _detected_lang_code != self.lang_code:\n"
+        f"{indent}    logger.debug(\n"
+        f'{indent}        f"Non-English speech detected (lang={{language_code}} -> kokoro={{_detected_lang_code}}); staying on {{self.lang_code}}"\n'
+        f"{indent}    )"
+    )
+
+
+new_src, count = pattern.subn(_replace, src)
+assert count == 2, f"expected 2 occurrences of the language-switch line, found {count}"
+compile(new_src, path, "exec")  # fail loudly here, not at import time in the app
+open(path, "w").write(new_src)
+print(f"kokoro_handler.py: locked TTS to English at {count} call site(s)")
+PYEOF
+fi
+
 # TTS: kokoro is pure-torch and portable (proven on the GB10 build). qwen3 TTS
 # may work on sm_87 (Ampere) unlike Blackwell, but kokoro keeps this identical
 # and dependency-light. Flip --tts if you want to try qwen3 later.

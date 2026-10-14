@@ -112,6 +112,8 @@ Then talk to Reachy.
 - [Troubleshooting](docs/07-troubleshooting.md) — every pitfall found while building this
 - [Mac controls](docs/08-mac-controls.md) — the `reachy` CLI, SwiftBar widget, and self-test
 - [Infrastructure & runbook](docs/09-infrastructure-and-runbook.md) — **all the nodes**, current state, what changed, and recovery procedures (read first)
+- [Vision router & camera UX](docs/10-vision-router-camera-ux.md) — how visual-intent turns are forced to the camera tool, and the camera choreography
+- [Head motion & face recognition](docs/11-head-motion-and-face-recognition.md) — **talking-sway & face-follow tuning** (slow = picture-friendly) + enroll/identify
 
 ## Known behaviours / open items
 

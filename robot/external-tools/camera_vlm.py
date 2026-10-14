@@ -31,7 +31,33 @@ logger = logging.getLogger(__name__)
 VLM_BASE_URL = os.environ.get("REACHY_VLM_BASE_URL")
 VLM_MODEL = os.environ.get("REACHY_VLM_MODEL")
 VLM_TIMEOUT_S = float(os.environ.get("REACHY_VLM_TIMEOUT_S", "90"))
+# LATENCY NOTE: the VLM generates at only ~10 tok/s, so the ~16s round-trip is
+# mostly generation time -- a rich, multi-sentence description IS the cost. We
+# keep the detailed answer on purpose (it's the point of the feature); the
+# canned "let me take a look" filler covers the wait so it isn't dead air.
+# If you ever want to trade detail for speed, lower REACHY_VLM_MAX_TOKENS and/or
+# set REACHY_VLM_BREVITY_DIRECTIVE to a "be concise" instruction (default: none).
 VLM_MAX_TOKENS = int(os.environ.get("REACHY_VLM_MAX_TOKENS", "220"))
+# Optional text prepended to the question to steer answer length. Empty by
+# default => full, detailed descriptions.
+VLM_BREVITY_DIRECTIVE = os.environ.get("REACHY_VLM_BREVITY_DIRECTIVE", "")
+
+# The VLM's own generic answer ("you're showing me something") when asked a
+# bare user question like "what am I showing you" -- it correctly notices an
+# object is present but doesn't commit to naming it. This is a VLM-side
+# grounding gap, not the conversational 7B being vague: the 7B never sees the
+# image and is deliberately told (profile.md) not to add detail beyond what
+# this description gives. Push the VLM itself to name things concretely via a
+# system message (kept separate from the user's question so it steers style
+# without polluting what was actually asked).
+VLM_SYSTEM_DIRECTIVE = os.environ.get(
+    "REACHY_VLM_SYSTEM_DIRECTIVE",
+    "You are the vision system for a robot. Look closely and identify the "
+    "specific object(s) in view by name (e.g. 'a yellow tape measure', "
+    "'a red coffee mug') -- never answer with just 'something' or 'an "
+    "object'. If the person is holding an item up or pointing it at the "
+    "camera, name that item first, then answer their question about it.",
+)
 
 # Face tracking centers tight on the nose, which frames close-up and often
 # crops out anything below the shoulders (e.g. "what color are my pants" came
@@ -194,20 +220,25 @@ class CameraVLM(Tool):
         """POST the frame + question to the vision model and return its description."""
         b64 = base64.b64encode(jpeg_bytes).decode("utf-8")
 
+        messages = []
+        if VLM_SYSTEM_DIRECTIVE:
+            messages.append({"role": "system", "content": VLM_SYSTEM_DIRECTIVE})
+        messages.append(
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": f"{VLM_BREVITY_DIRECTIVE}{question}"},
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": f"data:image/jpeg;base64,{b64}"},
+                    },
+                ],
+            }
+        )
+
         payload = {
             "model": VLM_MODEL,
-            "messages": [
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "text", "text": question},
-                        {
-                            "type": "image_url",
-                            "image_url": {"url": f"data:image/jpeg;base64,{b64}"},
-                        },
-                    ],
-                }
-            ],
+            "messages": messages,
             "max_tokens": VLM_MAX_TOKENS,
             "stream": False,
         }

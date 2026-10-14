@@ -14,6 +14,11 @@ export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
 #   reachy see               # wake + live-view Reachy's camera on this Mac (Ctrl-C to stop)
 #   reachy say "hello!"      # speak arbitrary text through Reachy's speaker
 #   reachy whisper "psst"    # whisper text (soft macOS Whisper voice)
+#   reachy enroll [name]     # guided face enrollment (front/left/right poses)
+#   reachy enroll-photos <name> [img...]  # add more samples (appends): live guided capture if no files, else from photo FILES
+#   reachy face-list                      # list enrolled people + sample counts
+#   reachy face-rename <old> <new>        # relabel/merge a person (fix STT-mangled names)
+#   reachy face-delete <name>             # remove a person entirely
 #   reachy dance             # one random dance (silent motion)
 #   reachy dance-long        # a longer routine of several dances back-to-back
 #   reachy waddle            # side-to-side penguin waddle
@@ -25,6 +30,9 @@ export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
 #   reachy stop              # stop the current move
 #   reachy happy [start|stop|toggle|status]  # silent random background moves (~10-20s)
 #   reachy attract [start|stop|toggle|status] # play attention sound when new face detected
+#   reachy follow [start|stop|toggle|status]  # head follows the nearest face (daemon tracking)
+#   reachy sway [0..1.5|off|status]           # talking head-sway amplitude (live; 0.3=nearly still)
+#   reachy media [status|acquire|release]     # daemon camera/mic/WebRTC pipeline (fix "awake but blind")
 #   reachy test              # run the self-test suite (motion + audio + happy)
 #   reachy status            # print motors + head pose + running app
 #   reachy volume 80         # set external-speaker (DAC) volume (0-100)
@@ -32,6 +40,7 @@ export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
 #   reachy unmute            # DAC volume 60
 #   reachy mic on|off|toggle # push-to-talk: gate the mic (stops speaker feedback)
 #   reachy talk [secs]       # timed push-to-talk: mic on for N s, then auto-off
+#   reachy warmup            # pre-warm the text + vision LLMs (auto-run on unmute)
 set -euo pipefail
 
 : "${ROBOT_IP:=10.0.0.20}"
@@ -43,7 +52,43 @@ set -euo pipefail
 BASE="http://${ROBOT_IP}:8000"
 HERE="$(cd "$(dirname "$(readlink "$0" || echo "$0")")" && pwd)"
 
+# Self-hosted LLM endpoints for `reachy warmup` — fired at every "unmute" so the
+# first turn after the mic opens isn't cold. These are reachable directly from
+# this Mac (same LAN as the GPU nodes); override in ~/.config/reachy/env if the
+# cluster moves. Text = the conversation model the s2s backend calls; VLM = the
+# vision model camera_vlm uses.
+: "${REACHY_TEXT_LLM_BASE_URL:=http://10.0.0.13:30802/v1}"
+: "${REACHY_TEXT_LLM_MODEL:=qwen2.5-7b}"
+: "${REACHY_VLM_BASE_URL:=http://10.0.0.10:30801/v1}"
+: "${REACHY_VLM_MODEL:=qwen2.5-vl-7b}"
+# Don't re-warm more than once per this many seconds (rapid push-to-talk presses
+# would otherwise spam the endpoints for no benefit).
+: "${REACHY_WARMUP_DEBOUNCE_S:=45}"
+
 rssh() { sshpass -p "$ROBOT_PASS" ssh -o StrictHostKeyChecking=accept-new -o ConnectTimeout=8 "${ROBOT_USER}@${ROBOT_IP}" "$@"; }
+
+# Warm both self-hosted LLMs (conversation text model + vision model) with a
+# tiny 1-token request each, in the background, so the first real turn after the
+# mic opens doesn't pay cold-start (prefill/CUDA-graph) latency. Best-effort:
+# output discarded, short timeouts, never fails the caller. Debounced via a
+# shared stamp file so back-to-back unmutes don't re-warm.
+warmup_llms() {
+  local stamp="${TMPDIR:-/tmp}/reachy-warmup.stamp" now last
+  now=$(date +%s)
+  if [ -f "$stamp" ]; then
+    last=$(cat "$stamp" 2>/dev/null || echo 0)
+    [ $(( now - last )) -lt "$REACHY_WARMUP_DEBOUNCE_S" ] && return 0
+  fi
+  echo "$now" > "$stamp" 2>/dev/null || true
+  local body='{"messages":[{"role":"user","content":"hi"}],"max_tokens":1,"temperature":0'
+  ( curl -s -m 6 -o /dev/null -H 'Content-Type: application/json' \
+      "${REACHY_TEXT_LLM_BASE_URL}/chat/completions" \
+      -d "${body},\"model\":\"${REACHY_TEXT_LLM_MODEL}\"}" >/dev/null 2>&1 || true ) &
+  ( curl -s -m 6 -o /dev/null -H 'Content-Type: application/json' \
+      "${REACHY_VLM_BASE_URL}/chat/completions" \
+      -d "${body},\"model\":\"${REACHY_VLM_MODEL}\"}" >/dev/null 2>&1 || true ) &
+  return 0
+}
 
 DANCES="pollen-robotics/reachy-mini-dances-library"
 EMOTIONS="pollen-robotics/reachy-mini-emotions-library"
@@ -65,7 +110,7 @@ SING_MOVES=(
 )
 
 usage() {
-  sed -n '3,28p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '8,42p' "$0" | sed 's/^# \{0,1\}//'
   exit 2
 }
 
@@ -148,6 +193,160 @@ case "${1:-}" in
     [ -z "$text" ] && exit 0
     exec env VOICE=Whisper "${HERE}/say-reachy.sh" "$text"
     ;;
+  enroll)
+    # Guided face enrollment. Triggers the robot's face service (localhost:9080,
+    # reachy-face-service.service), which speaks its own look-at-me/left/right
+    # prompts with a 3-2-1 countdown so the head settles before each shot,
+    # captures the poses, saves to known_faces.npz, and mirrors to Qdrant.
+    name="${2:-}"
+    [ -z "$name" ] && { echo "usage: reachy enroll <name>"; exit 2; }
+    echo "📸 Enrolling '$name' — watch Reachy and follow her spoken prompts…"
+    resp=$(rssh "curl -s --max-time 150 -X POST http://localhost:9080/enroll \
+      -H 'Content-Type: application/json' -d '{\"name\":\"${name//\"/}\"}'" 2>/dev/null || true)
+    python3 - "$resp" <<'PY'
+import sys, json
+try:
+    d = json.loads(sys.argv[1])
+except Exception:
+    print("no response from face service (is reachy-face-service running on the robot?)"); sys.exit(0)
+if d.get("error"):
+    print("enroll failed:", d["error"])
+else:
+    print(f"enrolled {d.get('enrolled')} — {d.get('accepted')} pose(s), DB now {d.get('total_db')}, qdrant={d.get('qdrant')}")
+PY
+    ;;
+  enroll-photos)
+    # Add more samples of an already-known (or new) person. enroll APPENDS
+    # (never overwrites), so run it as often as you like.
+    #   - No image args → LIVE guided capture (stand in front of Reachy, she
+    #     takes a few more poses and appends them). Handled just below.
+    #   - With image args → from PHOTO FILES on this Mac, so recognition has more
+    #     angles/lighting to match against. Uploads the
+    # images, runs the greeter's file-enroll (YuNet+SFace, one embedding per photo
+    # with a detectable face; mirrors to Qdrant), then restarts the face service
+    # so its in-memory DB reloads (the guided path updates live; this one doesn't).
+    name="${2:-}"
+    [ -z "$name" ] && { echo "usage: reachy enroll-photos <name> [image ...]"; exit 2; }
+    shift 2
+    if [ "$#" -eq 0 ]; then
+      # No photo files given → do a LIVE guided capture instead of erroring.
+      # The guided /enroll APPENDS (never overwrites), so this simply adds a few
+      # more live poses to '$name' — "stand in front of Reachy and take a few
+      # more pictures" rather than hunting for files on this Mac.
+      echo "📸 No photos given — stand in front of Reachy and follow her spoken prompts to add more samples for '$name'…"
+      resp=$(rssh "curl -s --max-time 150 -X POST http://localhost:9080/enroll \
+        -H 'Content-Type: application/json' -d '{\"name\":\"${name//\"/}\"}'" 2>/dev/null || true)
+      python3 - "$resp" <<'PY'
+import sys, json
+try:
+    d = json.loads(sys.argv[1])
+except Exception:
+    print("no response from face service (is reachy-face-service running on the robot?)"); sys.exit(0)
+if d.get("error"):
+    print("enroll failed:", d["error"])
+else:
+    print(f"enrolled {d.get('enrolled')} — {d.get('accepted')} pose(s), DB now {d.get('total_db')}, qdrant={d.get('qdrant')}")
+PY
+      exit 0
+    fi
+    rdir="/tmp/reachy-enroll-$$"
+    rssh "mkdir -p '$rdir'"
+    n=0
+    for f in "$@"; do
+      if [ ! -f "$f" ]; then echo "skip (not a file): $f"; continue; fi
+      if sshpass -p "$ROBOT_PASS" scp -q -o StrictHostKeyChecking=accept-new \
+           -o ConnectTimeout=8 "$f" "${ROBOT_USER}@${ROBOT_IP}:$rdir/" 2>/dev/null; then
+        n=$((n+1))
+      else
+        echo "upload failed: $f"
+      fi
+    done
+    if [ "$n" -eq 0 ]; then echo "no images uploaded"; rssh "rm -rf '$rdir'"; exit 1; fi
+    echo "📸 Enrolling '$name' from $n photo(s)…"
+    rssh "cd /home/pollen/reachy-face && \
+      /venvs/mini_daemon/bin/python face_greeter.py enroll '${name//\'/}' '$rdir'/* ; \
+      rm -rf '$rdir' ; \
+      sudo systemctl restart reachy-face-service.service >/dev/null 2>&1 || true"
+    echo "✅ Done — face service reloaded with the new samples. Try 'reachy identify'."
+    ;;
+  face-list)
+    # Show enrolled people + sample counts.
+    rssh "cd /home/pollen/reachy-face && /venvs/mini_daemon/bin/python face_greeter.py list"
+    ;;
+  face-rename)
+    # Relabel an enrolled person (also MERGES into <new> if it already exists).
+    # STT often mangles names on enroll (e.g. 'Alejandro' -> 'Aljad'); this fixes
+    # it without re-enrolling. Updates known_faces.npz + Qdrant, reloads service.
+    old="${2:-}"; new="${3:-}"
+    [ -z "$old" ] || [ -z "$new" ] && { echo "usage: reachy face-rename <old> <new>"; exit 2; }
+    rssh "cd /home/pollen/reachy-face && \
+      /venvs/mini_daemon/bin/python face_greeter.py rename '${old//\'/}' '${new//\'/}' ; \
+      sudo systemctl restart reachy-face-service.service >/dev/null 2>&1 || true"
+    echo "✅ Renamed. Face service reloaded."
+    ;;
+  face-delete)
+    # Remove an enrolled person entirely.
+    name="${2:-}"
+    [ -z "$name" ] && { echo "usage: reachy face-delete <name>"; exit 2; }
+    rssh "cd /home/pollen/reachy-face && \
+      /venvs/mini_daemon/bin/python face_greeter.py delete '${name//\'/}' ; \
+      sudo systemctl restart reachy-face-service.service >/dev/null 2>&1 || true"
+    echo "✅ Deleted '$name'. Face service reloaded."
+    ;;
+  enroll-prompt)
+    # AppleScript name dialog for the SwiftBar menu item, then guided enroll and
+    # a result dialog (SwiftBar items run with terminal=false, so no console).
+    name=$(osascript -e 'try
+      text returned of (display dialog "Enroll a face — who is this?" default answer "" with title "Reachy — Enroll Face" buttons {"Cancel","Enroll"} default button "Enroll")
+    on error
+      return ""
+    end try' 2>/dev/null || true)
+    [ -z "$name" ] && exit 0
+    osascript -e "display notification \"Follow Reachy's prompts: look at me, turn left, turn right.\" with title \"Enrolling ${name}…\"" >/dev/null 2>&1 || true
+    resp=$(rssh "curl -s --max-time 150 -X POST http://localhost:9080/enroll \
+      -H 'Content-Type: application/json' -d '{\"name\":\"${name//\"/}\"}'" 2>/dev/null || true)
+    msg=$(python3 - "$resp" <<'PY'
+import sys, json
+try:
+    d = json.loads(sys.argv[1])
+except Exception:
+    print("No response from the face service. Is reachy-face-service running on the robot?"); sys.exit(0)
+if d.get("error"):
+    print(f"Enrollment didn't get a clear face ({d['error']}). Try again in good light, facing the camera.")
+else:
+    print(f"Enrolled {d.get('enrolled')} — {d.get('accepted')} pose(s) captured. Reachy will remember them.")
+PY
+)
+    osascript -e "display dialog \"${msg:-Done.}\" with title \"Reachy — Enroll Face\" buttons {\"OK\"} default button \"OK\"" >/dev/null 2>&1 || true
+    ;;
+  identify)
+    # One-shot recognition of whoever is in front of the camera (no voice).
+    resp=$(rssh "curl -s --max-time 25 -X POST http://localhost:9080/identify" 2>/dev/null || true)
+    python3 - "$resp" <<'PY'
+import sys, json
+try:
+    d = json.loads(sys.argv[1])
+except Exception:
+    print("no response from face service (is reachy-face-service running on the robot?)"); sys.exit(0)
+name = d.get("name")
+print(f"{name} (cosine={d.get('score')})" if name else "<unknown> — not enrolled")
+PY
+    ;;
+  identify-prompt)
+    # SwiftBar menu item: identify + show the result in a dialog.
+    resp=$(rssh "curl -s --max-time 25 -X POST http://localhost:9080/identify" 2>/dev/null || true)
+    msg=$(python3 - "$resp" <<'PY'
+import sys, json
+try:
+    d = json.loads(sys.argv[1])
+except Exception:
+    print("No response from the face service. Is reachy-face-service running on the robot?"); sys.exit(0)
+name = d.get("name")
+print(f"That looks like {name}." if name else "I don't recognize this person yet. Use “Enroll a face…” to add them.")
+PY
+)
+    osascript -e "display dialog \"${msg:-Done.}\" with title \"Reachy — Who is this?\" buttons {\"OK\"} default button \"OK\"" >/dev/null 2>&1 || true
+    ;;
   dance)
     play_move "$DANCES" "${DANCE_MOVES[$((RANDOM % ${#DANCE_MOVES[@]}))]}"
     echo "dancing"
@@ -204,6 +403,57 @@ case "${1:-}" in
   attract)
     exec "${HERE}/reachy-attract-toggle.sh" "${2:-toggle}"
     ;;
+  follow)
+    # Face-following (daemon visual head tracking): start|stop|toggle|status.
+    exec "${HERE}/reachy-follow-toggle.sh" "${2:-toggle}"
+    ;;
+  media)
+    # Daemon media pipeline (camera, mic, the :8443 WebRTC signalling server).
+    # `listen`, `see` and the Control app all release it, and only the first two
+    # put it back — so a released pipeline is the usual reason Reachy is "up"
+    # but blind, deaf and not following faces.
+    case "${2:-status}" in
+      status)
+        curl -sS --max-time 5 "${BASE}/api/media/status" | python3 -c "
+import sys, json
+d = json.load(sys.stdin)
+print('media: ' + ('available' if d.get('available') else 'RELEASED — camera/mic/WebRTC down'))
+print('  raw: ' + json.dumps(d))"
+        ;;
+      acquire)
+        curl -sS --max-time 15 -X POST "${BASE}/api/media/acquire" >/dev/null 2>&1 || true
+        sleep 2
+        exec "$0" media status
+        ;;
+      release)
+        curl -sS --max-time 15 -X POST "${BASE}/api/media/release" >/dev/null 2>&1 || true
+        sleep 1
+        exec "$0" media status
+        ;;
+      *) echo "usage: reachy media [status|acquire|release]"; exit 2 ;;
+    esac
+    ;;
+  sway)
+    # Talking head-sway amplitude. 0 = still, ~0.3 = nearly still (default),
+    # ~0.6 subtle, 1.0 lively, 1.5 = vendor default. The daemon re-reads this
+    # live state file at the start of each spoken reply — no restart needed.
+    SWAY_FILE=/opt/reachy-custom/state/sway_master
+    arg="${2:-status}"
+    case "$arg" in
+      status)
+        v=$(rssh "cat ${SWAY_FILE} 2>/dev/null" 2>/dev/null || true)
+        echo "sway master: ${v:-0.3 (default)}"
+        ;;
+      off) rssh "printf '0\n' > ${SWAY_FILE}"; echo "sway off (0)" ;;
+      *)
+        if echo "$arg" | grep -qE '^[0-9]+(\.[0-9]+)?$'; then
+          rssh "printf '%s\n' '${arg}' > ${SWAY_FILE}"; echo "sway master -> ${arg}"
+        else
+          echo "usage: reachy sway <0..1.5 | off | status>"; exit 2
+        fi
+        ;;
+    esac
+    ;;
   test|selftest)
     exec "${HERE}/reachy-selftest.sh" ;;
   status)
@@ -234,13 +484,14 @@ case "${1:-}" in
     # Push-to-talk gate: mutes/unmutes the XMOS mic capture (card 0) so Reachy
     # doesn't hear its own voice from the external speaker (feedback).
     case "${2:-status}" in
-      on)   rssh "amixer -c 0 sset Headset,0 cap >/dev/null 2>&1; amixer -c 0 sset Headset,1 cap >/dev/null 2>&1; echo 'mic ON (listening)'" ;;
+      on)   warmup_llms; rssh "amixer -c 0 sset Headset,0 cap >/dev/null 2>&1; amixer -c 0 sset Headset,1 cap >/dev/null 2>&1; echo 'mic ON (listening)'" ;;
       off)  rssh "amixer -c 0 sset Headset,0 nocap >/dev/null 2>&1; amixer -c 0 sset Headset,1 nocap >/dev/null 2>&1; echo 'mic OFF'" ;;
       toggle)
         st=$(rssh "amixer -c 0 sget Headset,0 2>/dev/null | grep -oE '\[on\]|\[off\]' | head -1")
         if [ "$st" = "[on]" ]; then
           rssh "amixer -c 0 sset Headset,0 nocap >/dev/null 2>&1; amixer -c 0 sset Headset,1 nocap >/dev/null 2>&1; echo 'mic OFF'"
         else
+          warmup_llms
           rssh "amixer -c 0 sset Headset,0 cap >/dev/null 2>&1; amixer -c 0 sset Headset,1 cap >/dev/null 2>&1; echo 'mic ON (listening)'"
         fi ;;
       status)
@@ -277,11 +528,18 @@ case "${1:-}" in
     # Timed push-to-talk: unmute, let you speak, auto-mute after N seconds
     # (default 12) so Reachy replies to the speaker without hearing itself.
     secs="${2:-4}"
+    warmup_llms
     rssh "amixer -c 0 sset Headset,0 cap >/dev/null 2>&1; amixer -c 0 sset Headset,1 cap >/dev/null 2>&1"
     echo "🎙  mic ON — speak now (${secs}s)…"
     sleep "$secs"
     rssh "amixer -c 0 sset Headset,0 nocap >/dev/null 2>&1; amixer -c 0 sset Headset,1 nocap >/dev/null 2>&1"
     echo "mic OFF — Reachy will reply."
+    ;;
+  warmup)
+    # Pre-warm both self-hosted LLMs (fired automatically by mic on / talk;
+    # exposed here so the push-to-talk hotkeys and future wake word can reuse it).
+    warmup_llms
+    echo "warming ${REACHY_TEXT_LLM_MODEL} + ${REACHY_VLM_MODEL} (debounce ${REACHY_WARMUP_DEBOUNCE_S}s)"
     ;;
   -h|--help|help|"")
     usage

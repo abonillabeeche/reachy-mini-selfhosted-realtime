@@ -43,11 +43,22 @@ local function runMic(cmd)
     { "-p", ROBOT_PASS, "ssh", SSH_HOST, cmd }):start()
 end
 
+-- Pre-warm the two self-hosted LLMs (conversation text model + vision model) at
+-- unmute, so the first turn after the mic opens isn't cold. Reuses the same
+-- `reachy warmup` entrypoint the CLI uses (debounced there), fired
+-- fire-and-forget. Bare-PATH-safe: reachy sets its own PATH and warmup only
+-- needs system curl.
+local WARMUP = (os.getenv("HOME") or "") .. "/bin/reachy"
+local function warmupLLMs()
+  hs.task.new("/bin/bash", nil, { "-c", WARMUP .. " warmup" }):start()
+end
+
 -- ── Hold-to-talk ────────────────────────────────────────────────
 local holding = false
 local function holdStart()
   if holding then return end
   holding = true
+  warmupLLMs()
   runMic(MIC_ON)
   hs.alert.closeAll()
   hs.alert.show("🎙 Talking…", { textSize = 22 }, 3600)
@@ -66,6 +77,7 @@ local talkTimer = nil
 function reachyTalk(secs)
   secs = tonumber(secs) or 4
   if talkTimer then talkTimer:stop(); talkTimer = nil end
+  warmupLLMs()
   runMic(MIC_ON)
   local remaining = secs
   hs.alert.closeAll()

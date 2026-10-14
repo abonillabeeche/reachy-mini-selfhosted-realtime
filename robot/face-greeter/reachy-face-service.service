@@ -1,0 +1,31 @@
+[Unit]
+Description=Reachy Face Service (enroll + identify HTTP API on localhost:9080)
+After=reachy-mini-daemon.service network-online.target
+Wants=reachy-mini-daemon.service
+
+[Service]
+Type=simple
+User=pollen
+# Same low-priority treatment as the greeter: recognition never preempts the
+# daemon's motor / face-tracking loops on the Pi.
+CPUSchedulingPolicy=idle
+IOSchedulingClass=idle
+CPUWeight=10
+IOWeight=10
+# Let the daemon bring up media/camera after boot before we open a 2nd consumer.
+ExecStartPre=/bin/sleep 20
+# Enable + point the Qdrant mirror at the cluster NodePort (comment out to keep
+# recognition fully local with no dashboard mirror).
+Environment=FACE_QDRANT_ENABLED=1
+Environment=QDRANT_URL=http://10.0.0.12:31089
+# 0.4 matches face_greeter.py's own default and sits just above OpenCV's SFace
+# recommended cosine (~0.363); 0.6 was too strict — a correctly-aimed enrolled
+# face scored ~0.4-0.5 and got rejected as unknown.
+Environment=FACE_MATCH_THRESHOLD=0.4
+WorkingDirectory=/home/pollen/reachy-face
+ExecStart=/venvs/mini_daemon/bin/python -u /home/pollen/reachy-face/face_service.py
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

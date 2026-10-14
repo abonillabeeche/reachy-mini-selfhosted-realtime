@@ -13,6 +13,8 @@ Two model files are needed (download once, see fetch_models.sh):
 Standalone CLI (runs in the daemon venv which has cv2):
   face_greeter.py enroll  <name> <image...>   # add a person from photo(s)
   face_greeter.py list                         # show enrolled people
+  face_greeter.py rename  <old> <new>          # relabel (also merges into <new>)
+  face_greeter.py delete  <name>               # remove a person entirely
   face_greeter.py identify <image>             # who is in this image?
   face_greeter.py selftest <image>             # enroll+match sanity check
 
@@ -85,6 +87,46 @@ class FaceGreeter:
             self.embs = row if self.embs is None else np.vstack([self.embs, row])
             self.names.append(name)
         self._save()
+        # Best-effort mirror to Qdrant for the SUSE AI → Vector Databases
+        # dashboard. Local known_faces.npz (saved above) stays authoritative;
+        # this must never raise into the enroll path (offline-safe).
+        try:
+            import qdrant_mirror
+            if qdrant_mirror.enabled():
+                qdrant_mirror.upsert_many(name, embeddings)
+        except Exception:
+            pass
+
+    def rename(self, old: str, new: str) -> int:
+        """Rename every sample labelled ``old`` to ``new`` (case-insensitive).
+
+        Doubles as a merge: if ``new`` already exists, ``old``'s samples join it.
+        Returns the number of rows relabelled. Best-effort Qdrant payload update.
+        """
+        n = 0
+        for i, nm in enumerate(self.names):
+            if nm.strip().lower() == old.strip().lower():
+                self.names[i] = new
+                n += 1
+        if n:
+            self._save()
+            try:
+                import qdrant_mirror
+                if qdrant_mirror.enabled():
+                    qdrant_mirror.rename(old, new)
+            except Exception:
+                pass
+        return n
+
+    def delete(self, name: str) -> int:
+        """Remove every sample labelled ``name`` (case-insensitive). Returns count."""
+        keep = [i for i, nm in enumerate(self.names) if nm.strip().lower() != name.strip().lower()]
+        removed = len(self.names) - len(keep)
+        if removed:
+            self.names = [self.names[i] for i in keep]
+            self.embs = self.embs[keep] if self.embs is not None and len(self.embs) else self.embs
+            self._save()
+        return removed
 
     def match(self, emb: np.ndarray):
         """Return (name, score) of the best match, or (None, best_score)."""
@@ -134,6 +176,13 @@ def _cli():
     elif cmd == "list":
         from collections import Counter
         print("Enrolled:", dict(Counter(fg.names)) or "(empty)")
+    elif cmd == "rename":
+        old, new = sys.argv[2], sys.argv[3]
+        n = fg.rename(old, new)
+        print(f"Renamed {n} sample(s): {old!r} -> {new!r}. Total DB: {len(fg.names)}.")
+    elif cmd == "delete":
+        n = fg.delete(sys.argv[2])
+        print(f"Deleted {n} sample(s) for {sys.argv[2]!r}. Total DB: {len(fg.names)}.")
     elif cmd == "identify":
         img = cv2.imread(sys.argv[2])
         emb = fg.biggest_face_embedding(img)
