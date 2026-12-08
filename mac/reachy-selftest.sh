@@ -87,6 +87,30 @@ curl -sS --max-time 5 -X POST "${BASE}/api/motors/set_mode/enabled" >/dev/null 2
 MODE=$(curl -sS --max-time 5 "${BASE}/api/motors/status" | python3 -c "import sys,json; print(json.load(sys.stdin).get('mode',''))" 2>/dev/null)
 [ "$MODE" = "enabled" ] && ok "motors enable" || no "motors enable (mode=$MODE)"
 
+# 3) Our SDK head-motion tweaks. They patch files inside the reachy_mini wheel,
+#    so every robot software update silently wipes them (happened 1.11 -> 1.15.1).
+if [ -n "$ROBOT_PASS" ]; then
+  TWEAKS=$(rssh '
+    D=/venvs/mini_daemon/lib/python3.12/site-packages/reachy_mini
+    A=/venvs/apps_venv/lib/python3.12/site-packages/reachy_mini
+    m=""
+    grep -q "_ALPHA = 0.18" $D/vision/face_tracking.py || m="$m face_tracking"
+    grep -q "_read_sway_master" $D/motion/speech_tapper.py || m="$m sway(daemon)"
+    grep -q "_read_sway_master" $A/motion/speech_tapper.py || m="$m sway(app)"
+    grep -q "self._tracking_alpha = 0.06" $D/daemon/backend/abstract.py || m="$m tracking_alpha"
+    if grep -q "^_TRACKING_PITCH_TRIM_RAD" $D/daemon/backend/abstract.py; then
+      grep -q "^_TRACKING_PITCH_TRIM_RAD = float(np.radians(0.0))" $D/daemon/backend/abstract.py || m="$m pitch_trim"
+    fi
+    echo "${m:-ok}"')
+  [ "$TWEAKS" = "ok" ] && ok "SDK head-motion tweaks applied" \
+    || no "SDK head-motion tweaks missing:${TWEAKS:- (no answer)} — run robot/reapply-sdk-tweaks.sh"
+fi
+# 4) Stray background workers (e.g. a Happy loop whose PID file was lost) steal
+#    the daemon's single move slot and make move/audio tests flaky.
+STRAYS=$(pgrep -f '/reachy-(happy|attract)\.sh( |$)' | tr '\n' ' ')
+[ -z "$STRAYS" ] && ok "no stray happy/attract workers" \
+  || no "stray happy/attract workers running (pids: ${STRAYS}) — reachy happy stop"
+
 echo "── Motion actions ─────────────────────────────────────────────"
 test_move "waddle"       waddle
 test_move "dance"        dance

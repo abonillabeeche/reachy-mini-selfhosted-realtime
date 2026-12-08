@@ -16,7 +16,8 @@ set -euo pipefail
 
 : "${ROBOT_IP:=10.0.0.20}"
 BASE="http://${ROBOT_IP}:8000"
-STATE_FILE="${TMPDIR:-/tmp}/reachy-follow.state"
+STATE_FILE="${REACHY_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/reachy}/reachy-follow.state"
+mkdir -p "$(dirname "$STATE_FILE")"
 
 start() {
   local out

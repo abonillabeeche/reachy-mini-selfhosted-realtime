@@ -102,7 +102,7 @@ TRACK=$(curl -sS --max-time 5 -X POST "${BASE}/api/media/tracking/enable" \
   -H "Content-Type: application/json" -d '{"weight":1.0}' 2>/dev/null || true)
 if echo "$TRACK" | grep -q '"enabled": *true'; then
   # Keep the `reachy follow` / SwiftBar cache honest — wake just turned it on.
-  echo on > "${TMPDIR:-/tmp}/reachy-follow.state"
+  _sd="${REACHY_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/reachy}"; mkdir -p "$_sd"; echo on > "$_sd/reachy-follow.state"
 else
   echo "    !! Face tracking not enabled — ${TRACK:-no response}"
   [ "$MEDIA_OK" = "0" ] && echo "       (media never came back; try: reachy media acquire)"

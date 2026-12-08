@@ -7,17 +7,29 @@
 #   reachy-attract-toggle status  → prints "on" or "off"
 set -euo pipefail
 
-STATE_DIR="${TMPDIR:-/tmp}"
+# Persistent state dir, NOT $TMPDIR: macOS purges $TMPDIR files untouched for
+# ~3 days, which orphaned a long-running worker (status said "off", stop was a
+# no-op, and it kept firing moves for weeks).
+STATE_DIR="${REACHY_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/reachy}"
+mkdir -p "$STATE_DIR"
 PID_FILE="${STATE_DIR}/reachy-attract.pid"
 LOG_FILE="${STATE_DIR}/reachy-attract.log"
 ATTRACT="$(cd "$(dirname "$(readlink "$0" || echo "$0")")" && pwd)/reachy-attract.sh"
 
+WORKER_RE='/reachy-attract\.sh( |$)'
+
 is_running() {
-  [ -f "$PID_FILE" ] || return 1
-  local pid
-  pid=$(<"$PID_FILE") || return 1
-  kill -0 "$pid" 2>/dev/null
+  local pid=""
+  [ -f "$PID_FILE" ] && pid=$(<"$PID_FILE")
+  if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then return 0; fi
+  # PID file missing/stale: adopt a stray worker so status/stop still see it.
+  pid=$(pgrep -f "$WORKER_RE" 2>/dev/null | head -1)
+  [ -n "$pid" ] || return 1
+  echo "$pid" > "$PID_FILE"
 }
+
+# Kill any other worker instances (strays from a lost PID file).
+kill_strays() { pkill -"${1:-TERM}" -f "$WORKER_RE" 2>/dev/null || true; }
 
 start() {
   if is_running; then
@@ -42,6 +54,7 @@ stop() {
       sleep 1
     done
     is_running && kill -KILL "$pid" 2>/dev/null || true
+    kill_strays TERM
     rm -f "$PID_FILE"
   else
     rm -f "$PID_FILE"
