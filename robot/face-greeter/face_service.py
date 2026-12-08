@@ -38,7 +38,9 @@ import subprocess
 import sys
 import threading
 import time
+import wave
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import urllib.error
 import urllib.request
 
 import base64
@@ -60,6 +62,10 @@ DAEMON_BASE = os.environ.get("DAEMON_BASE", "http://localhost:8000").rstrip("/")
 POSES = [p.strip() for p in os.environ.get("FACE_ENROLL_POSES", "front,left,right").split(",") if p.strip()]
 SPEAK_S = float(os.environ.get("FACE_ENROLL_SPEAK_S", "2.0"))
 COUNTDOWN_S = float(os.environ.get("FACE_ENROLL_COUNTDOWN_S", "2.5"))
+# Extra gap after a prompt finishes (head-settle / breathing room). The
+# countdown uses a tiny pad so the shot lands right on "one".
+PROMPT_PAD_S = float(os.environ.get("FACE_ENROLL_PROMPT_PAD_S", "0.6"))
+COUNTDOWN_PAD_S = float(os.environ.get("FACE_ENROLL_COUNTDOWN_PAD_S", "0.15"))
 GRAB_N = int(os.environ.get("FACE_ENROLL_GRAB_N", "6"))
 VOTE_N = int(os.environ.get("IDENTIFY_VOTE_N", "8"))
 # Reject faces smaller than this (px wide, full-res frame) on identify — a small
@@ -103,13 +109,52 @@ def _daemon_play(key: str) -> None:
     fname = PROMPT_WAVS.get(key)
     if not fname:
         return
-    try:
-        body = json.dumps({"file": fname}).encode()
-        req = urllib.request.Request(f"{DAEMON_BASE}/api/media/play_sound",
-                                     data=body, headers={"Content-Type": "application/json"})
-        urllib.request.urlopen(req, timeout=5).read()
-    except Exception as e:
-        log.debug("play_sound(%s) failed: %s", fname, e)
+    body = json.dumps({"file": fname}).encode()
+    for attempt in (1, 2):
+        try:
+            req = urllib.request.Request(f"{DAEMON_BASE}/api/media/play_sound",
+                                         data=body, headers={"Content-Type": "application/json"})
+            urllib.request.urlopen(req, timeout=5).read()
+            return
+        except urllib.error.HTTPError as e:
+            # SDK >=1.14 answers 404 for a missing sound (it used to be a silent
+            # "ok"). Uploads live in the daemon's /tmp/reachy_mini_sounds, which
+            # a daemon update/restart can wipe while this service keeps running,
+            # so re-upload the prompts once and retry.
+            if e.code == 404 and attempt == 1:
+                log.info("prompt %s missing on daemon; re-uploading prompts", fname)
+                _upload_prompts()
+                continue
+            log.warning("play_sound(%s) failed: HTTP %s", fname, e.code)
+            return
+        except Exception as e:
+            log.debug("play_sound(%s) failed: %s", fname, e)
+            return
+
+
+_dur_cache: dict[str, float] = {}
+
+
+def _clip_seconds(key: str) -> float:
+    """Length of a prompt WAV in seconds (0.0 if unknown). Cached."""
+    fname = PROMPT_WAVS.get(key)
+    if not fname:
+        return 0.0
+    if fname not in _dur_cache:
+        try:
+            with wave.open(os.path.join(HERE, "greetings", fname), "rb") as w:
+                _dur_cache[fname] = w.getnframes() / float(w.getframerate())
+        except Exception:
+            _dur_cache[fname] = 0.0
+    return _dur_cache[fname]
+
+
+def _say(key: str, min_wait: float, pad: float = PROMPT_PAD_S) -> None:
+    """Play a prompt and block until it has finished (clip length + pad), never
+    less than min_wait. play_sound returns immediately, so fixed sleeps shorter
+    than the clip let the NEXT prompt cut this one off mid-sentence."""
+    _daemon_play(key)
+    time.sleep(max(min_wait, _clip_seconds(key) + pad))
 
 
 def _upload_prompts() -> None:
@@ -284,29 +329,25 @@ def do_enroll(name: str) -> dict:
         else:
             log.warning("do_enroll: could not mute mic; proceeding anyway")
         try:
-            _daemon_play("intro")
-            time.sleep(SPEAK_S)
+            _say("intro", SPEAK_S)
             collected: list[np.ndarray] = []
             pose_results = {}
             for pose in POSES:
-                _daemon_play(pose)          # "look at me" / "turn to your left" / ...
-                time.sleep(SPEAK_S)         # let the spoken prompt + head-nudge settle
-                _daemon_play("countdown")   # "ready? three... two... one"
-                time.sleep(COUNTDOWN_S)     # hold still through the countdown
+                _say(pose, SPEAK_S)         # "look at me" / "turn to your left" / ... (waits for clip end + settle)
+                _say("countdown", COUNTDOWN_S, COUNTDOWN_PAD_S)  # "ready? three... two... one"
                 _daemon_play("shutter")     # click at the capture instant (like camera_vlm)
                 frames = _grab(GRAB_N)
                 emb = _best_embedding_from(frames)
                 if emb is None:
-                    _daemon_play("noface")
                     pose_results[pose] = "no_face"
-                    time.sleep(SPEAK_S)
+                    _say("noface", SPEAK_S)
                     continue
                 collected.append(emb)
                 pose_results[pose] = "ok"
             if not collected:
                 return {"error": "no usable faces captured", "poses": pose_results}
             _greeter.enroll(name, collected)   # saves npz + best-effort Qdrant mirror
-            _daemon_play("done")
+            _say("done", 0.0, 0.0)          # finish "got it!" before the mic reopens
             return {
                 "enrolled": name,
                 "accepted": len(collected),
