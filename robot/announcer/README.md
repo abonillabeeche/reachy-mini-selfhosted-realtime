@@ -11,7 +11,7 @@ Reachy Mini says out loud what a webhook event reports, for example the events o
 | person (no face match within 6 s) | "Someone is in the garage." |
 | pet | "Looks like Whiskers is in the garage." / "There is a cat in the garage." |
 
-"Door state learned" (startup), "… is home" (first seen at startup), `absent` and `capture` are not spoken.
+Heimdall's **Send test** button (Settings → Notifications) is spoken as "This is a test announcement from Garage Heimdall.". "Door state learned" (startup), "… is home" (first seen at startup), `absent` and `capture` are not spoken.
 
 ## How it works
 

@@ -51,6 +51,7 @@ DEFAULTS = {
         "pet": "There is a {species} in the garage.",
         "pets": "There are {n} {species}s in the garage.",
         "pet_named": "Looks like {name} is in the garage.",
+        "test": "This is a test announcement from Garage Heimdall.",
     },
 }
 
@@ -107,6 +108,8 @@ def subject(text, verb_re):
 def phrase_for(ev):
     """(cooldown key, sentence) or None if this event shouldn't be spoken."""
     P, kind, text = CFG["phrases"], ev.get("kind"), ev.get("text", "")
+    if text.startswith("Test notification"):    # Heimdall Settings -> Notifications -> Send test
+        return "test", P["test"]
     if kind == "door":
         if "learned" in text.lower():
             return None
