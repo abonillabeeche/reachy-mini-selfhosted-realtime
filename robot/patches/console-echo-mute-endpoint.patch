@@ -1,0 +1,30 @@
+--- console.py.orig	2026-12-09 15:46:07.540104189 -0500
++++ console.py	2026-12-09 15:46:16.413768922 -0500
+@@ -563,6 +563,27 @@
+         def _favicon() -> Response:
+             return Response(status_code=204)
+ 
++        # POST /api/echo_mute?seconds=N -> extend the mic echo gate by N seconds.
++        # Sounds played through the daemon (/api/media/play_sound, e.g. the
++        # garage announcer) bypass the conversation app, so the echo gate in
++        # huggingface_realtime.py never closes for them and the robot hears and
++        # transcribes its own announcement as user speech. A caller asks for
++        # "clip length + tail" right before playing. Only extends the existing
++        # _assistant_audio_mute_until (never shortens it, never touches the
++        # user's mic mute / ALSA capture switches); capped at 120 s.
++        @settings_app.post("/api/echo_mute")
++        def _echo_mute(seconds: float = 0.0) -> dict[str, object]:
++            handler = self.handler
++            if not hasattr(handler, "_assistant_audio_mute_until"):
++                return {"ok": False, "reason": "no echo gate on this handler"}
++            seconds = max(0.0, min(float(seconds), 120.0))
++            handler._assistant_audio_mute_until = max(
++                handler._assistant_audio_mute_until, time.monotonic() + seconds
++            )
++            remaining = handler._assistant_audio_mute_until - time.monotonic()
++            logger.info("Echo mute: mic gated for %.1fs (requested %.1fs via /api/echo_mute)", remaining, seconds)
++            return {"ok": True, "muted_for_s": round(remaining, 2)}
++
+         # ── JSON-RPC control surface (/rpc) ──────────────────────────────
+         # The single wire format both the local browser UI and remote WebRTC
+         # clients use (the daemon relays it over the DataChannel). Notifications

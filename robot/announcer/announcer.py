@@ -9,7 +9,9 @@ GET  /          status + the last announcements
 Speech is rendered with Kokoro (CPU) in the same voice the conversation app
 uses, uploaded once to the robot daemon (/api/media/sounds/upload, the file
 name is a hash of the text) and played with /api/media/play_sound. Playback
-waits while the robot is running a move.
+waits while the robot is running a move. Right before playing, the
+conversation app's mic echo gate is extended for the clip length + a tail
+(POST :7860/api/echo_mute) so the robot doesn't transcribe its own announcement.
 
 Config: JSON file at $ANNOUNCER_CONFIG (see config.example.json).
 """
@@ -35,10 +37,16 @@ DEFAULTS = {
     "volume_gain": 1.0,
     "events": ["door", "arrival", "departure", "person", "pet", "face"],
     "quiet_hours": "",            # "22:30-07:00", local time (TZ env)
-    "cooldown_seconds": {"door": 0, "arrival": 30, "departure": 30, "person": 180, "pet": 300, "face": 300},
+    "cooldown_seconds": {"door": 0, "arrival": 30, "departure": 30, "person": 180, "pet": 300, "face": 300, "vehicle": 60},
     "person_wait_for_face": 6,    # hold "someone is in the garage" this long in case a face match follows
     "max_event_age": 90,          # drop events older than this (retries, backlog)
     "move_wait_max": 10,
+    # The robot hears its own announcement (daemon playback bypasses the
+    # conversation app's echo gate). Before playing, ask the conversation app
+    # (POST <conversation_url>/api/echo_mute?seconds=N) to gate the mic for the
+    # clip length + echo_mute_tail. "" = robot_url host, port 7860.
+    "conversation_url": "",
+    "echo_mute_tail": 3.0,
     "pronounce": {},              # {"Mach-E": "Mack E"}: spoken spelling of names
     "phrases": {
         "door_open": "The garage door is opening.",
@@ -48,6 +56,9 @@ DEFAULTS = {
         "person": "Someone is in the garage.",
         "people": "There are {n} people in the garage.",
         "face": "{name} is in the garage.",
+        "face_driveway": "{name} is in the driveway.",
+        "person_driveway": "Someone is in the driveway.",
+        "people_driveway": "There are {n} people in the driveway.",
         "pet": "There is a {species} in the garage.",
         "pets": "There are {n} {species}s in the garage.",
         "pet_named": "Looks like {name} is in the garage.",
@@ -123,12 +134,18 @@ def phrase_for(ev):
     if kind == "departure":
         v = subject(text, "left") or "car"
         return f"departure:{v}", P["departure"].format(vehicle=v)
+    out = ev.get("camera") == "driveway"   # Heimdall's second, outdoor camera
     if kind == "face":
-        name = ev.get("person") or subject(text, "recognized")
-        return (f"face:{name}", P["face"].format(name=name)) if name else None
+        name = ev.get("person") or subject(text, "recognized|is in")
+        return (f"face:{name}", P["face_driveway" if out else "face"].format(name=name)) if name else None
     if kind == "person":
         n = first_int(text)
-        return "person", P["people"].format(n=NUM.get(n, n)) if n > 1 else P["person"]
+        sfx = "_driveway" if out else ""
+        return "person", P["people" + sfx].format(n=NUM.get(n, n)) if n > 1 else P["person" + sfx]
+    if kind == "vehicle":   # driveway vehicles: "Pickup (ABC 123) approaching the driveway" -> "Pickup approaching the driveway."
+        if ev.get("action") in ("identified", "is_parked"):
+            return None
+        return f"vehicle:{ev.get('action')}:{ev.get('vehicle') or ev.get('plate') or ''}", re.sub(r"\s*\([^)]*\)", "", text) + "."
     if kind == "pet":
         if ev.get("pet"):
             return f"pet:{ev['pet']}", P["pet_named"].format(name=ev["pet"])
@@ -193,14 +210,40 @@ def upload(name, wav):
     robot("/api/media/sounds/upload", body, f"multipart/form-data; boundary={b}", timeout=30)
 
 
+clip_seconds = {}     # file name -> clip duration (s)
+
+
+def wav_seconds(wav):
+    import soundfile as sf
+    info = sf.info(io.BytesIO(wav))
+    return info.frames / float(info.samplerate)
+
+
+def echo_mute(seconds):
+    """Ask the conversation app to drop mic frames while the clip plays."""
+    base = CFG.get("conversation_url") or re.sub(r":\d+/*$", "", CFG["robot_url"].rstrip("/")) + ":7860"
+    req = urllib.request.Request(f"{base.rstrip('/')}/api/echo_mute?seconds={seconds:.2f}", data=b"", method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=3) as r:
+            res = json.loads(r.read() or b"{}")
+        if not res.get("ok"):
+            log(f"echo mute not applied: {res}")
+    except Exception as e:    # never block the announcement on this
+        log(f"echo mute request failed: {e!r}")
+
+
 def speak(text):
     say = spoken(text)
     name = "announce_" + hashlib.sha1(f"{CFG['voice']}|{CFG['speed']}|{CFG['volume_gain']}|{say}".encode()).hexdigest()[:12] + ".wav"
     files = (robot("/api/media/sounds") or {}).get("files", [])
     if name not in files:    # uploads live in the daemon's temp dir: gone after a daemon restart
         t0 = time.time()
-        upload(name, render(say))
+        wav = render(say)
+        clip_seconds[name] = wav_seconds(wav)
+        upload(name, wav)
         log(f"rendered+uploaded {name} in {time.time() - t0:.1f}s")
+    elif name not in clip_seconds:    # uploaded by an earlier announcer run: re-render locally for the length
+        clip_seconds[name] = wav_seconds(render(say))
     deadline = time.time() + float(CFG["move_wait_max"])
     while time.time() < deadline:
         try:
@@ -209,6 +252,7 @@ def speak(text):
         except Exception:
             break
         time.sleep(0.5)
+    echo_mute(clip_seconds[name] + float(CFG["echo_mute_tail"]))
     robot("/api/media/play_sound", json.dumps({"file": name}).encode())
 
 

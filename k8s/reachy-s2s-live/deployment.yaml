@@ -34,8 +34,13 @@ spec:
         # forces thinking off (s2s can't send extra body fields). ~1s to a tool call;
         # qwen2.5-7b skipped camera_vlm and made answers up. Rollback: qwen2.5-7b /
         # http://10.0.0.13:30802/v1 / EMPTY (the 7B is still served on agx-orin-1).
+        # 2026-12-09: synced to live -- the router's voice route is now
+        # glm-5.3-flash-voice (same base URL). chat_size (default 30) only bounds
+        # *user* turns; tool-call items without a user turn are never trimmed and
+        # s2s has no token-based trim flag, so a client tool loop can still fill
+        # the 196k context (see robot/patches/idle_do_nothing-no-response.patch).
         - name: LLM_MODEL
-          value: deepseek-v4-flash-voice
+          value: glm-5.3-flash-voice
         - name: LLM_BASE_URL
           value: http://10.0.0.12:30803/v1
         - name: LLM_API_KEY

@@ -9,8 +9,10 @@
 #
 #   ./robot/reapply-sdk-tweaks.sh          # then: reachy wake (daemon restart)
 #
-# Idempotent. install.sh step 8 calls it too. The conversation-app patches
-# (steps 4-7) live in reachy_mini_conversation_app and survive SDK-only updates.
+# Idempotent. install.sh step 8 calls it too. The older conversation-app patches
+# (install.sh steps 4-7) live in reachy_mini_conversation_app and survive
+# SDK-only updates; the two app fixes at the end of this script are re-applied
+# here as well.
 set -euo pipefail
 [ -f "$HOME/.config/reachy/env" ] && . "$HOME/.config/reachy/env"
 : "${ROBOT_IP:?set ROBOT_IP}"
@@ -68,6 +70,27 @@ ssh_do "sudo sed -i 's/^_TRACKING_PITCH_TRIM_RAD = float(np\.radians(15\.0))/_TR
   ${DAEMON}/daemon/backend/abstract.py && \
   { grep -q '^_TRACKING_PITCH_TRIM_RAD = float(np.radians(0.0))' ${DAEMON}/daemon/backend/abstract.py && \
     echo 'tracking pitch trim set to 0'; } || echo '(no tracking pitch trim in this SDK, or line changed)'"
+# Conversation-app fixes (app venv, reachy_mini_conversation_app). Kept here so
+# they come back after an app update too, not only on a fresh install.sh:
+#  4) tools/idle_do_nothing.py -- needs_response = False. Otherwise a
+#     model-initiated idle_do_nothing requests a new response, the model calls
+#     idle_do_nothing again, and the loop (2,328 rounds on 2026-12-09) fills the
+#     s2s context until every reply fails with ContextWindowExceeded.
+#  5) console.py -- POST :7860/api/echo_mute?seconds=N extends the mic echo
+#     gate. The garage announcer calls it before /api/media/play_sound, whose
+#     audio otherwise bypasses the gate and gets transcribed as user speech.
+# Both need a conversation-app restart (reachy wake / daemon restart) to load.
+CONV=/venvs/apps_venv/lib/python3.12/site-packages/reachy_mini_conversation_app
+scp_to "${HERE}"/patches/idle_do_nothing-no-response.patch "${HERE}"/patches/console-echo-mute-endpoint.patch
+ssh_do "cd ${CONV}/tools && \
+  sudo patch -p0 -N --dry-run < /tmp/idle_do_nothing-no-response.patch >/dev/null 2>&1 && \
+  sudo patch -p0 -N < /tmp/idle_do_nothing-no-response.patch || \
+  echo '(idle_do_nothing patch already applied or file changed — skipping)'"
+ssh_do "cd ${CONV} && \
+  sudo patch -p0 -N --dry-run < /tmp/console-echo-mute-endpoint.patch >/dev/null 2>&1 && \
+  sudo patch -p0 -N < /tmp/console-echo-mute-endpoint.patch || \
+  echo '(console echo_mute patch already applied or file changed — skipping)'"
+ssh_do "sudo rm -f ${CONV}/tools/__pycache__/idle_do_nothing*.pyc ${CONV}/__pycache__/console*.pyc"
 ssh_do "sudo rm -f ${DAEMON}/vision/__pycache__/face_tracking*.pyc \
   ${DAEMON}/motion/__pycache__/speech_tapper*.pyc \
   ${APP_RM}/motion/__pycache__/speech_tapper*.pyc \

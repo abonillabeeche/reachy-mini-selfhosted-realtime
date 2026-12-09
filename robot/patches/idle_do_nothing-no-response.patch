@@ -1,0 +1,15 @@
+--- idle_do_nothing.py.orig	2026-12-09 15:45:15.292144979 -0500
++++ idle_do_nothing.py	2026-12-09 15:45:15.330796480 -0500
+@@ -11,6 +11,12 @@
+     """Explicitly choose no action during an idle turn."""
+ 
+     name = "idle_do_nothing"
++    # Staying still needs no spoken follow-up. With the default (True), a
++    # model-initiated idle_do_nothing sent its result back AND requested a new
++    # response, so the model answered by calling idle_do_nothing again -- a
++    # self-sustaining loop (2,328 rounds on 2026-12-09) that filled the 196k
++    # context until every reply failed with ContextWindowExceeded.
++    needs_response = False
+     description = (
+         "Use only in response to an idle time update when you intentionally want Reachy to stay still and silent "
+         "instead of choosing another idle action."
