@@ -1,0 +1,13 @@
+FROM python:3.12-slim
+RUN apt-get update && apt-get install -y --no-install-recommends espeak-ng && rm -rf /var/lib/apt/lists/*
+RUN pip install --no-cache-dir torch --index-url https://download.pytorch.org/whl/cpu \
+ && pip install --no-cache-dir "kokoro>=0.9.4" soundfile numpy \
+ && python -m spacy download en_core_web_sm
+ENV HF_HOME=/opt/hf PYTHONUNBUFFERED=1
+# Bake the model and voice into the image: no download at runtime.
+RUN python -c "from kokoro import KPipeline; p=KPipeline(lang_code='a', repo_id='hexgrad/Kokoro-82M'); [x for x in p('Ready.', voice='af_heart')]"
+ENV HF_HUB_OFFLINE=1
+COPY announcer.py /app/announcer.py
+USER 65534
+EXPOSE 8090
+CMD ["python", "/app/announcer.py"]

@@ -1,0 +1,8 @@
+{
+  "robot_url": "http://reachy-mini.local:8000",
+  "voice": "af_heart",
+  "events": ["door", "arrival", "departure", "person", "pet", "face"],
+  "quiet_hours": "22:30-07:00",
+  "pronounce": {"Mach-E": "Mack E"},
+  "phrases": {"door_open": "The garage door is opening."}
+}
